@@ -53,7 +53,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - `FetchError` (network, 5xx, misbehaving server) is never stored; a corrupt jar is stored with `error` set; a 404 is remembered in `missing`.
 - PURL qualifiers never choose the host: `repository_url` is ignored.
 - Never use `chrono` (unmaintained); timestamps are `jiff`.
-- `libtea-core` (and the dev-dependency `libtea-client`) come from an exact reviewed `rev` of sbomify/libtea-rs#118, which adds the model constructors; `Cargo.lock` also pins the commit and `deny.toml` allows the source. Switch to crates.io once a release has the constructors.
+- `libtea-core` (and the dev-dependency `libtea-client`) come from sbomify/libtea-rs pinned by `rev` to the `master` commit that merged the model constructors (sbomify/libtea-rs#118); `deny.toml` allows only that git source. Switch to crates.io once a release has the constructors.
 - libtea-core models are `#[non_exhaustive]`: build them with `new(...)` and set optional fields afterwards, never with struct literals.
 
 ## Testing

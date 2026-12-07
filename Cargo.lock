@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "libtea-client"
 version = "26.12.0"
-source = "git+https://github.com/vpetersson-bot/libtea-rs?rev=948376129891034e543a33097e95f40d7dbfe627#948376129891034e543a33097e95f40d7dbfe627"
+source = "git+https://github.com/sbomify/libtea-rs?rev=8a0696dfcb524f8dd3e34be7af47c827f1c3743e#8a0696dfcb524f8dd3e34be7af47c827f1c3743e"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1198,7 +1198,7 @@ dependencies = [
 [[package]]
 name = "libtea-core"
 version = "26.12.0"
-source = "git+https://github.com/vpetersson-bot/libtea-rs?rev=948376129891034e543a33097e95f40d7dbfe627#948376129891034e543a33097e95f40d7dbfe627"
+source = "git+https://github.com/sbomify/libtea-rs?rev=8a0696dfcb524f8dd3e34be7af47c827f1c3743e#8a0696dfcb524f8dd3e34be7af47c827f1c3743e"
 dependencies = [
  "base64 0.23.1",
  "blake2",

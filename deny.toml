@@ -26,6 +26,6 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# libtea-core / libtea-client come from a reviewed revision of sbomify/libtea-rs#118 until a release has the
-# model constructors (Cargo.lock pins the commit).
-allow-git = ["https://github.com/vpetersson-bot/libtea-rs"]
+# libtea-core / libtea-client are pinned to a sbomify/libtea-rs master commit until a crates.io
+# release has the model constructors.
+allow-git = ["https://github.com/sbomify/libtea-rs"]
