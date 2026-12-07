@@ -179,7 +179,7 @@ MSRV is Rust 1.89, set by rusqlite.
 
 ### libtea dependency
 
-The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are not released yet, so `Cargo.toml` takes both crates from that PR's branch (`Cargo.lock` pins the commit) and `deny.toml` allows that git source. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are not released yet, so `Cargo.toml` pins both crates to the reviewed commit of that PR using `rev`, and `deny.toml` allows that git source. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
 
 ## License
 

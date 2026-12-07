@@ -12,7 +12,7 @@
 //!   `/actuator/sbom`.
 //!
 //! It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), built on the
-//! [`libtea`] models.
+//! [`libtea_core`] models.
 //!
 //! | Module | Contents | pypi-tea |
 //! |---|---|---|
@@ -21,7 +21,7 @@
 //! | [`store`] | SQLite storage | `db.py`, `store.py` |
 //! | [`resolver`] | Bounded, single-flight on-demand resolution | `lookup.py`, `jobs.py`, `worker.py` |
 //! | [`ingest`] | Resolve one jar or actuator target into stored records | `ingest.py` |
-//! | [`tea`] | Pure builders from stored records to [`libtea`] models | `tea.py` |
+//! | [`tea`] | Pure builders from stored records to [`libtea_core`] models | `tea.py` |
 //! | [`maven`], [`actuator`], [`zip`], [`jar`], [`sbom_format`], [`purl`], [`uuids`] | Upstream clients and parsers | `services/` |
 
 pub mod actuator;

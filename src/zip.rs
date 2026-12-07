@@ -197,6 +197,22 @@ impl<S: ByteSource + Sync> Archive<S> {
         if entry.flags & 1 != 0 {
             return Err(corrupt(format!("{} is encrypted", entry.name)));
         }
+        // A forged central directory can claim a tiny output but gigabytes of
+        // compressed input. Bound it before even the speculative header read.
+        // Allow DEFLATE framing overhead for incompressible members.
+        let max_compressed = max_bytes.saturating_add(max_bytes / 1000).saturating_add(65_536);
+        if entry.compressed_size > max_compressed {
+            return Err(corrupt(format!(
+                "{}: compressed member exceeds the size limit",
+                entry.name
+            )));
+        }
+        if !matches!(entry.method, 0 | 8) {
+            return Err(corrupt(format!(
+                "{}: compression method {} is not supported",
+                entry.name, entry.method
+            )));
+        }
         // Local header, name and extra field, then the data. Guess the local extra field is as long as
         // the central one; read again if it isn't.
         let remaining = self.source.size().saturating_sub(entry.header_offset);
@@ -206,21 +222,28 @@ impl<S: ByteSource + Sync> Archive<S> {
                 entry.name
             )));
         }
-        let guess = (30 + entry.name.len() as u64 + entry.central_extra_len + entry.compressed_size).min(remaining);
+        let guess = 30u64
+            .saturating_add(entry.name.len() as u64)
+            .saturating_add(entry.central_extra_len)
+            .saturating_add(entry.compressed_size)
+            .min(remaining);
         let head = self.read(entry.header_offset, guess).await?;
         if u32_at(&head, 0) != Some(LOCAL_SIG) {
             return Err(corrupt(format!("{}: bad local header", entry.name)));
         }
         let name_len = u64::from(u16_at(&head, 26).unwrap_or_default());
         let extra_len = u64::from(u16_at(&head, 28).unwrap_or_default());
-        let data_offset = entry.header_offset + 30 + name_len + extra_len;
+        let data_offset = entry
+            .header_offset
+            .checked_add(30 + name_len + extra_len)
+            .ok_or_else(|| corrupt("offset overflow"))?;
         let data = self.read(data_offset, entry.compressed_size).await?;
         let content = match entry.method {
             0 => data,
             8 => {
                 let mut out = Vec::with_capacity(to_usize(entry.size.min(max_bytes))?);
                 flate2::read::DeflateDecoder::new(data.as_slice())
-                    .take(max_bytes + 1)
+                    .take(max_bytes.saturating_add(1))
                     .read_to_end(&mut out)
                     .map_err(|e| corrupt(format!("{}: {e}", entry.name)))?;
                 out
@@ -415,5 +438,34 @@ mod tests {
         let mut archive = Archive::new(bytes, None);
         let entries = archive.entries().await.unwrap();
         assert!(matches!(archive.read_entry(&entries[0], 1024).await, Err(ZipError::Corrupt(m)) if m.contains("CRC")));
+    }
+
+    #[tokio::test]
+    async fn compressed_size_is_bounded_before_reading_the_source() {
+        struct NoReads;
+        impl ByteSource for NoReads {
+            type Error = std::convert::Infallible;
+            fn size(&self) -> u64 {
+                u64::MAX
+            }
+            #[allow(clippy::unused_async_trait_impl)] // Any I/O is a test failure.
+            async fn read_at(&self, _: u64, _: u64) -> Result<Vec<u8>, Self::Error> {
+                panic!("an oversized compressed member must be rejected before I/O")
+            }
+        }
+        for compressed_size in [1 << 30, u64::MAX] {
+            let entry = Entry {
+                name: "META-INF/sbom/application.cdx.json".into(),
+                size: 1,
+                method: 8,
+                flags: 0,
+                crc32: 0,
+                compressed_size,
+                header_offset: 0,
+                central_extra_len: 0,
+            };
+            let error = Archive::new(NoReads, None).read_entry(&entry, 32 * 1024 * 1024).await;
+            assert!(matches!(error, Err(ZipError::Corrupt(message)) if message.contains("compressed member")));
+        }
     }
 }

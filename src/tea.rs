@@ -1,4 +1,4 @@
-//! Pure builders from stored records to TEA 1.0.0 [`libtea`] models. No I/O.
+//! Pure builders from stored records to TEA 1.0.0 [`libtea_core`] models. No I/O.
 
 use libtea_core::discovery::DiscoveryServer;
 use libtea_core::enums::{ArtifactType, CollectionOwner, CollectionUpdateReasonType, IdentifierType};

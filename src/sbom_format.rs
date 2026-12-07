@@ -95,7 +95,11 @@ fn detect_xml(text: &str) -> Option<Detected> {
         };
         return Some(Detected::new(format!("CycloneDX/{version}"), CYCLONEDX_XML));
     }
-    let head = &text[..text.len().min(4096)];
+    let mut end = text.len().min(4096);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
     (tag.contains("rdf") && head.contains("spdx.org")).then(|| Detected::new("SPDX/unknown".to_owned(), SPDX_RDF))
 }
 
@@ -155,5 +159,11 @@ mod tests {
         ] {
             assert_eq!(detect(content), None);
         }
+    }
+
+    #[test]
+    fn xml_prefix_limit_may_split_a_multibyte_character() {
+        let xml = format!("<rdf>{}éspdx.org</rdf>", " ".repeat(4090));
+        assert_eq!(detect(xml.as_bytes()), None);
     }
 }

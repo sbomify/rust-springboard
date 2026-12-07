@@ -38,6 +38,8 @@ enum Command {
 fn build(settings: &Settings) -> Result<Resolver, String> {
     let client = reqwest::Client::builder()
         .user_agent(rust_springboard::USER_AGENT)
+        // Only operator-configured upstreams receive requests and custom headers.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(settings.upstream_timeout)
         .build()
         .map_err(|e| e.to_string())?;
@@ -124,5 +126,44 @@ async fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_springboard::config::ActuatorTarget;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn upstream_redirect_cannot_forward_custom_credentials() {
+        let source = MockServer::start().await;
+        let destination = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/actuator/sbom"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/stolen", destination.uri())))
+            .expect(1)
+            .mount(&source)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            database_path: dir.path().join("db"),
+            ..Settings::default()
+        };
+        let resolver = build(&settings).unwrap();
+        let target = ActuatorTarget {
+            name: "test".into(),
+            url: format!("{}/actuator", source.uri()).parse().unwrap(),
+            purl: None,
+            headers: [("x-api-key".into(), "private-key".into())].into(),
+        };
+        assert!(resolver.poll_target(&target).await.is_err());
+        destination.verify().await;
     }
 }

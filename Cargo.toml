@@ -21,13 +21,12 @@ hex = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 # The model constructors this server needs are not in a libtea-core release yet: they are in
 # sbomify/libtea-rs#118. Switch to the crates.io release once it is published.
-libtea-core = { version = "26.12.0", git = "https://github.com/vpetersson-bot/libtea-rs", branch = "feat/model-constructors" }
+libtea-core = { version = "26.12.0", git = "https://github.com/vpetersson-bot/libtea-rs", rev = "948376129891034e543a33097e95f40d7dbfe627" }
 percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "gzip"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -39,7 +38,7 @@ url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.10", features = ["serde", "v5"] }
 
 [dev-dependencies]
-libtea-client = { version = "26.12.0", git = "https://github.com/vpetersson-bot/libtea-rs", branch = "feat/model-constructors" }
+libtea-client = { version = "26.12.0", git = "https://github.com/vpetersson-bot/libtea-rs", rev = "948376129891034e543a33097e95f40d7dbfe627" }
 tempfile = "3.13"
 wiremock = "0.6"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
