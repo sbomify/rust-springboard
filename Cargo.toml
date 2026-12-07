@@ -1,0 +1,54 @@
+[package]
+name = "rust-springboard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Transparency Exchange API (TEA) server for the SBOMs Spring Boot embeds in its jars and serves from /actuator/sbom"
+license = "Apache-2.0"
+repository = "https://github.com/sbomify/rust-springboard"
+readme = "README.md"
+# A server, not a library for crates.io; and libtea is a git dependency until it is published.
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tracing"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+crc32fast = "1.4"
+flate2 = "1.0"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
+# libtea is not on crates.io yet: pinned to the merge of sbomify/rust-libtea#1. Switch to the
+# crates.io release once it is published.
+libtea = { version = "0.1.0", git = "https://github.com/sbomify/rust-libtea", rev = "c4b5c1e" }
+percent-encoding = "2.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "gzip"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.9"
+tower-http = { version = "0.6", features = ["timeout", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.10", features = ["serde", "v5"] }
+
+[dev-dependencies]
+tempfile = "3.13"
+wiremock = "0.6"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+doc_markdown = "allow"

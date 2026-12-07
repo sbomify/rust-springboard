@@ -1,0 +1,419 @@
+//! A ZIP reader over byte ranges, so only the central directory and the members asked for cross the
+//! wire.
+//!
+//! The parser is written against [`ByteSource`]: a remote file read with HTTP range requests
+//! ([`crate::maven`]), or a whole file in memory when the repository ignores `Range`. It handles
+//! ZIP64, stored and deflated members, and checks each member's CRC-32.
+
+use std::future::Future;
+use std::io::Read;
+
+/// Bytes of a file, by range.
+pub trait ByteSource {
+    /// Error of a failed read.
+    type Error;
+
+    /// Total size of the file.
+    fn size(&self) -> u64;
+
+    /// Read `len` bytes at `offset`. The range is within the file.
+    fn read_at(&self, offset: u64, len: u64) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+}
+
+/// The whole file in memory.
+impl ByteSource for Vec<u8> {
+    type Error = std::convert::Infallible;
+
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, len: u64) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(self.len());
+        let end = usize::try_from(offset.saturating_add(len))
+            .unwrap_or(usize::MAX)
+            .min(self.len());
+        std::future::ready(Ok(self[start..end].to_vec()))
+    }
+}
+
+/// Why a ZIP could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum ZipError<E> {
+    /// Reading the file failed.
+    #[error(transparent)]
+    Source(E),
+    /// The file is not a ZIP this reader can use; reading it again will not help.
+    #[error("{0}")]
+    Corrupt(String),
+}
+
+fn corrupt<E>(message: impl Into<String>) -> ZipError<E> {
+    ZipError::Corrupt(message.into())
+}
+
+/// Largest central directory read (a jar of ~100k entries is ~10 MiB).
+pub const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of the end of the file to read first: the end-of-central-directory record with the
+/// longest comment, and usually the whole central directory.
+pub const TAIL_BYTES: u64 = 64 * 1024;
+
+const EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const CENTRAL_SIG: u32 = 0x0201_4b50;
+const LOCAL_SIG: u32 = 0x0403_4b50;
+const EOCD_LEN: usize = 22;
+
+/// One member of the archive, from its central directory record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Member name (path inside the archive).
+    pub name: String,
+    /// Uncompressed size.
+    pub size: u64,
+    method: u16,
+    flags: u16,
+    crc32: u32,
+    compressed_size: u64,
+    header_offset: u64,
+    central_extra_len: u64,
+}
+
+impl Entry {
+    /// Whether the member is a directory.
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.name.ends_with('/')
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+fn to_usize<E>(n: u64) -> Result<usize, ZipError<E>> {
+    usize::try_from(n).map_err(|_| corrupt("size does not fit in memory"))
+}
+
+/// A ZIP archive over a [`ByteSource`].
+pub struct Archive<S> {
+    source: S,
+    /// Bytes already read, by offset: the tail, then anything else fetched.
+    chunks: Vec<(u64, Vec<u8>)>,
+}
+
+impl<S: ByteSource + Sync> Archive<S> {
+    /// An archive over `source`. `tail` is the end of the file if the caller already has it, as
+    /// `(offset, bytes)`.
+    pub fn new(source: S, tail: Option<(u64, Vec<u8>)>) -> Self {
+        Self {
+            source,
+            chunks: tail.into_iter().collect(),
+        }
+    }
+
+    async fn read(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, ZipError<S::Error>> {
+        let end = offset.checked_add(len).ok_or_else(|| corrupt("offset overflow"))?;
+        if end > self.source.size() {
+            return Err(corrupt(format!(
+                "range {offset}..{end} is past the end of the file ({} bytes)",
+                self.source.size()
+            )));
+        }
+        for (start, data) in &self.chunks {
+            if *start <= offset && end <= start + data.len() as u64 {
+                let from = to_usize(offset - start)?;
+                return Ok(data[from..from + to_usize(len)?].to_vec());
+            }
+        }
+        let data = self.source.read_at(offset, len).await.map_err(ZipError::Source)?;
+        if data.len() as u64 != len {
+            return Err(corrupt(format!("short read: wanted {len} bytes, got {}", data.len())));
+        }
+        self.chunks.push((offset, data.clone()));
+        Ok(data)
+    }
+
+    /// Every member, from the central directory.
+    pub async fn entries(&mut self) -> Result<Vec<Entry>, ZipError<S::Error>> {
+        let size = self.source.size();
+        if size < EOCD_LEN as u64 {
+            return Err(corrupt("too small to be a ZIP"));
+        }
+        let tail_start = size.saturating_sub(TAIL_BYTES);
+        let tail = self.read(tail_start, size - tail_start).await?;
+        let eocd = (0..=tail.len() - EOCD_LEN)
+            .rev()
+            .find(|&i| u32_at(&tail, i) == Some(EOCD_SIG))
+            .ok_or_else(|| corrupt("no end of central directory record"))?;
+        let field16 = |at| u16_at(&tail, eocd + at).ok_or_else(|| corrupt("truncated end record"));
+        let field32 = |at| u32_at(&tail, eocd + at).ok_or_else(|| corrupt("truncated end record"));
+        let mut count = u64::from(field16(10)?);
+        let mut cd_size = u64::from(field32(12)?);
+        let mut cd_offset = u64::from(field32(16)?);
+
+        if count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+            let eocd_offset = tail_start + eocd as u64;
+            let locator_offset = eocd_offset
+                .checked_sub(20)
+                .ok_or_else(|| corrupt("ZIP64 locator missing"))?;
+            let locator = self.read(locator_offset, 20).await?;
+            if u32_at(&locator, 0) != Some(ZIP64_LOCATOR_SIG) {
+                return Err(corrupt("ZIP64 locator missing"));
+            }
+            let z64_offset = u64_at(&locator, 8).ok_or_else(|| corrupt("bad ZIP64 locator"))?;
+            let z64 = self.read(z64_offset, 56).await?;
+            if u32_at(&z64, 0) != Some(ZIP64_EOCD_SIG) {
+                return Err(corrupt("bad ZIP64 end record"));
+            }
+            count = u64_at(&z64, 32).ok_or_else(|| corrupt("bad ZIP64 end record"))?;
+            cd_size = u64_at(&z64, 40).ok_or_else(|| corrupt("bad ZIP64 end record"))?;
+            cd_offset = u64_at(&z64, 48).ok_or_else(|| corrupt("bad ZIP64 end record"))?;
+        }
+        if cd_size > MAX_CENTRAL_DIRECTORY_BYTES {
+            return Err(corrupt(format!("central directory of {cd_size} bytes is too large")));
+        }
+        let cd = self.read(cd_offset, cd_size).await?;
+        parse_central_directory(&cd, count)
+    }
+
+    /// The uncompressed content of `entry`, refused when larger than `max_bytes`.
+    pub async fn read_entry(&mut self, entry: &Entry, max_bytes: u64) -> Result<Vec<u8>, ZipError<S::Error>> {
+        if entry.size > max_bytes {
+            return Err(corrupt(format!(
+                "{} is {} bytes, over the {max_bytes} limit",
+                entry.name, entry.size
+            )));
+        }
+        if entry.flags & 1 != 0 {
+            return Err(corrupt(format!("{} is encrypted", entry.name)));
+        }
+        // Local header, name and extra field, then the data. Guess the local extra field is as long as
+        // the central one; read again if it isn't.
+        let remaining = self.source.size().saturating_sub(entry.header_offset);
+        if remaining < 30 {
+            return Err(corrupt(format!(
+                "{}: local header is past the end of the file",
+                entry.name
+            )));
+        }
+        let guess = (30 + entry.name.len() as u64 + entry.central_extra_len + entry.compressed_size).min(remaining);
+        let head = self.read(entry.header_offset, guess).await?;
+        if u32_at(&head, 0) != Some(LOCAL_SIG) {
+            return Err(corrupt(format!("{}: bad local header", entry.name)));
+        }
+        let name_len = u64::from(u16_at(&head, 26).unwrap_or_default());
+        let extra_len = u64::from(u16_at(&head, 28).unwrap_or_default());
+        let data_offset = entry.header_offset + 30 + name_len + extra_len;
+        let data = self.read(data_offset, entry.compressed_size).await?;
+        let content = match entry.method {
+            0 => data,
+            8 => {
+                let mut out = Vec::with_capacity(to_usize(entry.size.min(max_bytes))?);
+                flate2::read::DeflateDecoder::new(data.as_slice())
+                    .take(max_bytes + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| corrupt(format!("{}: {e}", entry.name)))?;
+                out
+            }
+            m => {
+                return Err(corrupt(format!(
+                    "{}: compression method {m} is not supported",
+                    entry.name
+                )));
+            }
+        };
+        if content.len() as u64 != entry.size {
+            return Err(corrupt(format!(
+                "{}: expected {} bytes, got {}",
+                entry.name,
+                entry.size,
+                content.len()
+            )));
+        }
+        if crc32fast::hash(&content) != entry.crc32 {
+            return Err(corrupt(format!("{}: CRC-32 mismatch", entry.name)));
+        }
+        Ok(content)
+    }
+}
+
+fn parse_central_directory<E>(cd: &[u8], count: u64) -> Result<Vec<Entry>, ZipError<E>> {
+    let mut entries = Vec::with_capacity(to_usize(count.min(65_536))?);
+    let mut at = 0usize;
+    while at < cd.len() {
+        if u32_at(cd, at) != Some(CENTRAL_SIG) {
+            break; // digital signature record or padding
+        }
+        let field16 = |o| u16_at(cd, at + o).ok_or_else(|| corrupt("truncated central directory"));
+        let field32 = |o| u32_at(cd, at + o).ok_or_else(|| corrupt("truncated central directory"));
+        let flags = field16(8)?;
+        let method = field16(10)?;
+        let crc32 = field32(16)?;
+        let mut compressed_size = u64::from(field32(20)?);
+        let mut size = u64::from(field32(24)?);
+        let name_len = usize::from(field16(28)?);
+        let extra_len = usize::from(field16(30)?);
+        let comment_len = usize::from(field16(32)?);
+        let mut header_offset = u64::from(field32(42)?);
+        let name_start = at + 46;
+        let extra_start = name_start + name_len;
+        let next = extra_start + extra_len + comment_len;
+        let name_bytes = cd
+            .get(name_start..extra_start)
+            .ok_or_else(|| corrupt("truncated central directory"))?;
+        let extra = cd
+            .get(extra_start..extra_start + extra_len)
+            .ok_or_else(|| corrupt("truncated central directory"))?;
+        // Bit 11: the name is UTF-8. Jars always set it or use ASCII; CP437 names are read lossily.
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+
+        // ZIP64 extended information: only the fields whose 32-bit value is saturated, in this order.
+        let mut e = 0usize;
+        while e + 4 <= extra.len() {
+            let id = u16_at(extra, e).unwrap_or_default();
+            let len = usize::from(u16_at(extra, e + 2).unwrap_or_default());
+            let body = extra.get(e + 4..e + 4 + len).unwrap_or_default();
+            if id == 0x0001 {
+                let mut f = 0usize;
+                let mut take = |value: &mut u64| {
+                    if *value == 0xFFFF_FFFF
+                        && let Some(v) = u64_at(body, f)
+                    {
+                        *value = v;
+                        f += 8;
+                    }
+                };
+                take(&mut size);
+                take(&mut compressed_size);
+                take(&mut header_offset);
+            }
+            e += 4 + len;
+        }
+        entries.push(Entry {
+            name,
+            size,
+            method,
+            flags,
+            crc32,
+            compressed_size,
+            header_offset,
+            central_extra_len: extra_len as u64,
+        });
+        at = next;
+    }
+    if entries.len() as u64 != count {
+        return Err(corrupt(format!(
+            "central directory lists {} entries, end record says {count}",
+            entries.len()
+        )));
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use ::zip::write::SimpleFileOptions;
+    use ::zip::{CompressionMethod, ZipWriter};
+
+    use super::*;
+
+    fn build(members: &[(&str, &[u8], CompressionMethod)], zip64: bool) -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data, method) in members {
+            let opts = SimpleFileOptions::default()
+                .compression_method(*method)
+                .large_file(zip64);
+            w.start_file(*name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    async fn read_all(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
+        let mut archive = Archive::new(bytes, None);
+        let entries = archive.entries().await.unwrap();
+        let mut out = Vec::new();
+        for e in entries.iter().filter(|e| !e.is_dir()) {
+            out.push((e.name.clone(), archive.read_entry(e, 1 << 20).await.unwrap()));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn stored_and_deflated() {
+        let big = vec![b'x'; 100_000];
+        let bytes = build(
+            &[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\n",
+                    CompressionMethod::Stored,
+                ),
+                ("META-INF/sbom/application.cdx.json", &big, CompressionMethod::Deflated),
+            ],
+            false,
+        );
+        let got = read_all(bytes).await;
+        assert_eq!(
+            got[0],
+            ("META-INF/MANIFEST.MF".to_owned(), b"Manifest-Version: 1.0\r\n".to_vec())
+        );
+        assert_eq!(got[1].1, big);
+    }
+
+    #[tokio::test]
+    async fn zip64() {
+        let got = read_all(build(&[("a.txt", b"hello", CompressionMethod::Deflated)], true)).await;
+        assert_eq!(got, vec![("a.txt".to_owned(), b"hello".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn many_entries_beyond_the_tail() {
+        let names: Vec<String> = (0..3000)
+            .map(|i| format!("BOOT-INF/classes/com/example/Class{i:05}.class"))
+            .collect();
+        let members: Vec<(&str, &[u8], CompressionMethod)> = names
+            .iter()
+            .map(|n| (n.as_str(), &b"x"[..], CompressionMethod::Stored))
+            .collect();
+        let bytes = build(&members, false);
+        let mut archive = Archive::new(bytes, None);
+        assert_eq!(archive.entries().await.unwrap().len(), 3000);
+    }
+
+    #[tokio::test]
+    async fn limits_and_corruption() {
+        let bytes = build(&[("a.txt", &[7u8; 2048], CompressionMethod::Deflated)], false);
+        let mut archive = Archive::new(bytes.clone(), None);
+        let entries = archive.entries().await.unwrap();
+        assert!(matches!(
+            archive.read_entry(&entries[0], 1024).await,
+            Err(ZipError::Corrupt(_))
+        ));
+
+        assert!(matches!(
+            Archive::new(b"not a zip at all, sorry!".to_vec(), None).entries().await,
+            Err(ZipError::Corrupt(_))
+        ));
+
+        // Flip a byte of the stored content: the CRC check catches it.
+        let mut bytes = build(&[("a.txt", b"hello world", CompressionMethod::Stored)], false);
+        let at = bytes.windows(5).position(|w| w == b"hello").unwrap();
+        bytes[at] = b'j';
+        let mut archive = Archive::new(bytes, None);
+        let entries = archive.entries().await.unwrap();
+        assert!(matches!(archive.read_entry(&entries[0], 1024).await, Err(ZipError::Corrupt(m)) if m.contains("CRC")));
+    }
+}

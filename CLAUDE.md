@@ -1,0 +1,64 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+rust-springboard is a [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) 1.0.0 server for the SBOMs Spring Boot (3.3+) embeds in its jars (`META-INF/sbom/`, named by the manifest's `Sbom-Location`) and serves from `/actuator/sbom`. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea) and builds its responses from the [libtea](https://github.com/sbomify/rust-libtea) models.
+
+## Commands
+
+```bash
+cargo run -- serve                           # API on 127.0.0.1:8000 (serve is the default)
+cargo run -- lookup 'pkg:maven/g/a@1.0'      # resolve one PURL, print the release
+cargo run -- poll                            # poll actuator targets once
+cargo test                                   # unit + integration tests, offline
+cargo test --test maven classifier           # one test
+cargo clippy --all-targets -- -D warnings    # clippy::pedantic is on in Cargo.toml
+cargo fmt --all                              # max_width 120
+cargo deny check                             # advisories, licenses, sources
+```
+
+MSRV is 1.89 (rusqlite 0.41+ needs it); CI tests it. Keep `rust-version` in `Cargo.toml` and the CI matrix in step.
+
+## Architecture
+
+The rule, as in pypi-tea: **a lookup of a stored release never leaves SQLite**, and upstream work is bounded.
+
+```
+main.rs        CLI: serve / lookup / poll
+app.rs         axum router, every TEA endpoint, paging and sorting, errors   (py: app.py, routes/tea.py)
+config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py: config.py)
+store.rs       All SQL. One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
+resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
+ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
+tea.rs         Pure builders from records to libtea models                   (py: tea.py)
+maven.rs       Repository client: suffix-range open, RemoteSource, checksums (py: services/pypi.py, wheel_reader.py)
+zip.rs         ZIP reader over a ByteSource (ranges or in-memory), ZIP64, CRC check
+jar.rs         Manifest parsing, which members are SBOMs
+actuator.rs    GET /sbom and /sbom/{id}
+sbom_format.rs Content-based format detection                                (py: services/sbom_format.py)
+purl.rs        Maven PURL parsing; coordinates restricted to path-safe characters
+uuids.rs       Deterministic UUID v5                                         (py: services/uuids.py)
+```
+
+Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> stored component (or an actuator-reported release for a main-jar PURL) -> otherwise join/start the single resolution of that jar and wait `resolve_wait` -> `LookupError::Pending` / `Overloaded` become 503 + Retry-After.
+
+## Key rules
+
+- Handlers never do upstream I/O directly; only the resolver does.
+- Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.
+- Page tokens carry the query state (path, id filter, sort) and are rejected with `INVALID_PAGE_TOKEN` for any other query.
+- A UUID derives from a component key (`maven:<g>:<a>:<v>:<classifier>:<type>` or `actuator:<target>:<version>`) or a product PURL; never change the derivation, it would change every public UUID.
+- `FetchError` (network, 5xx, misbehaving server) is never stored; a corrupt jar is stored with `error` set; a 404 is remembered in `missing`.
+- PURL qualifiers never choose the host: `repository_url` is ignored.
+- Never use `chrono` (unmaintained); timestamps are `jiff`.
+- `libtea` is a git dependency pinned by `rev`, allowed in `deny.toml`; switch to crates.io once it is published.
+
+## Testing
+
+`tests/common` builds Spring Boot-shaped jars with the `zip` crate, serves them from a wiremock repository that honours `Range` (`RangeFile`), starts the real server on an ephemeral port over an in-memory store, and drives it with the libtea client. Tests never touch the network.
+
+## Design docs
+
+- `docs/FUTURE.md`: what pypi-tea has that this doesn't yet, and other deferred items.

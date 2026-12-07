@@ -1,0 +1,185 @@
+//! Fixtures: Spring Boot archives, a range-capable fake Maven repository, and a running server.
+
+#![allow(dead_code)]
+
+use std::io::{Cursor, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use libtea::{TeaClient, TeaClientBuilder};
+use rust_springboard::app::{self, AppState};
+use rust_springboard::config::Settings;
+use rust_springboard::maven::MavenRepository;
+use rust_springboard::resolver::Resolver;
+use rust_springboard::store::Store;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use url::Url;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+/// A CycloneDX SBOM of a Maven application.
+pub fn cyclonedx(group: &str, artifact: &str, version: &str) -> Vec<u8> {
+    serde_json::to_vec_pretty(&json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {"component": {
+            "type": "application",
+            "group": group,
+            "name": artifact,
+            "version": version,
+            "purl": format!("pkg:maven/{group}/{artifact}@{version}?type=jar"),
+        }},
+        "components": [{"type": "library", "name": "spring-core", "version": "6.2.0"}],
+    }))
+    .unwrap()
+}
+
+/// An SPDX SBOM.
+pub fn spdx() -> Vec<u8> {
+    br#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","name":"jvm"}"#.to_vec()
+}
+
+/// A Spring Boot uber jar as the Maven and Gradle plugins build it: manifest first, loader classes,
+/// the application and its stored nested jars, and the SBOM under META-INF/sbom/.
+pub fn spring_boot_jar(sbom: Option<&[u8]>) -> Vec<u8> {
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut manifest = String::from(
+        "Manifest-Version: 1.0\r\nMain-Class: org.springframework.boot.loader.launch.JarLauncher\r\n\
+Start-Class: com.example.demo.DemoApplication\r\nSpring-Boot-Version: 3.3.0\r\n",
+    );
+    if sbom.is_some() {
+        manifest.push_str("Sbom-Format: CycloneDX\r\nSbom-Location: META-INF/sbom/application.cdx.json\r\n");
+    }
+    manifest.push_str("\r\n");
+    w.add_directory("META-INF/", deflated).unwrap();
+    w.start_file("META-INF/MANIFEST.MF", deflated).unwrap();
+    w.write_all(manifest.as_bytes()).unwrap();
+    if let Some(sbom) = sbom {
+        w.add_directory("META-INF/sbom/", deflated).unwrap();
+        w.start_file("META-INF/sbom/application.cdx.json", deflated).unwrap();
+        w.write_all(sbom).unwrap();
+    }
+    for i in 0..200 {
+        w.start_file(format!("org/springframework/boot/loader/Class{i}.class"), deflated)
+            .unwrap();
+        w.write_all(&[0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+    }
+    // A nested library jar, stored as Spring Boot requires; big enough that range reads matter.
+    w.start_file("BOOT-INF/lib/spring-core-6.2.0.jar", stored).unwrap();
+    w.write_all(&vec![0x5a; 512 * 1024]).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Serves a file, honouring `Range` unless told not to.
+pub struct RangeFile {
+    pub bytes: Vec<u8>,
+    pub ranges: bool,
+    pub delay: Duration,
+}
+
+impl Respond for RangeFile {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let len = self.bytes.len();
+        let range = request
+            .headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes="))
+            .filter(|_| self.ranges);
+        let template = match range {
+            None => ResponseTemplate::new(200).set_body_bytes(self.bytes.clone()),
+            Some(spec) => {
+                let (start, end) = match spec.split_once('-').unwrap() {
+                    ("", suffix) => (len.saturating_sub(suffix.parse().unwrap()), len - 1),
+                    (start, "") => (start.parse().unwrap(), len - 1),
+                    (start, end) => (start.parse().unwrap(), end.parse::<usize>().unwrap().min(len - 1)),
+                };
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes {start}-{end}/{len}").as_str())
+                    .set_body_bytes(self.bytes[start..=end].to_vec())
+            }
+        };
+        template
+            .insert_header("last-modified", "Wed, 05 Jun 2024 10:00:00 GMT")
+            .set_delay(self.delay)
+    }
+}
+
+/// Publish `bytes` in the fake repository at `repo_path` (relative to `/maven2/`), with a `.sha256`.
+pub async fn publish(server: &MockServer, repo_path: &str, bytes: Vec<u8>, ranges: bool, delay: Duration) {
+    let sha = sha256_hex(&bytes);
+    Mock::given(method("GET"))
+        .and(path(format!("/maven2/{repo_path}")))
+        .respond_with(RangeFile { bytes, ranges, delay })
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/maven2/{repo_path}.sha256")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sha))
+        .mount(server)
+        .await;
+}
+
+/// A running server.
+pub struct TestServer {
+    /// Root URL (`http://127.0.0.1:<port>`).
+    pub root: String,
+    /// The resolver behind it.
+    pub resolver: Resolver,
+}
+
+impl TestServer {
+    /// The TEA API base URL.
+    pub fn base(&self) -> String {
+        format!("{}/v1.0.0", self.root)
+    }
+
+    pub fn client(&self) -> TeaClient {
+        builder().build(&self.base()).unwrap()
+    }
+}
+
+/// A client suited to a local server: plaintext HTTP, no retries, private addresses allowed.
+pub fn builder() -> TeaClientBuilder {
+    TeaClient::builder()
+        .max_retries(0)
+        .backoff(Duration::from_millis(1))
+        .timeout(Duration::from_secs(10))
+        .allow_private_ips(true)
+}
+
+/// Start a server over an in-memory store, reading Maven archives from `maven` (a mock server's
+/// `/maven2/`) if given.
+pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Settings)) -> TestServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let mut settings = Settings {
+        server_root_url: root.clone(),
+        maven_repository_url: maven.map(|m| Url::parse(&format!("{}/maven2/", m.uri())).unwrap()),
+        resolve_wait: Duration::from_secs(5),
+        ..Settings::default()
+    };
+    configure(&mut settings);
+    let client = reqwest::Client::new();
+    let repo = settings
+        .maven_repository_url
+        .clone()
+        .map(|url| MavenRepository::new(url, client.clone(), settings.max_archive_bytes));
+    let resolver = Resolver::new(Store::in_memory().unwrap(), repo, client, &settings);
+    let state = AppState {
+        resolver: resolver.clone(),
+        settings: Arc::new(settings),
+    };
+    tokio::spawn(app::serve(listener, app::router(state)));
+    TestServer { root, resolver }
+}

@@ -1,0 +1,152 @@
+//! Polling running applications' /actuator/sbom.
+
+mod common;
+
+use common::{cyclonedx, spdx, start};
+use libtea::{DownloadOptions, IdentifierType, PageOptions};
+use rust_springboard::config::parse_targets;
+use serde_json::json;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+async fn actuator(app: &MockServer, application: Vec<u8>) {
+    Mock::given(method("GET"))
+        .and(path("/actuator/sbom"))
+        .and(header("authorization", "Bearer s3cret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ids": ["application", "jvm"]})))
+        .mount(app)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/actuator/sbom/application"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(application, "application/vnd.cyclonedx+json"))
+        .mount(app)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/actuator/sbom/jvm"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(spdx(), "application/spdx+json"))
+        .mount(app)
+        .await;
+}
+
+fn target(app: &MockServer, extra: &str) -> rust_springboard::config::ActuatorTarget {
+    parse_targets(&format!(
+        "[[target]]\nname = \"orders\"\nurl = \"{}/actuator\"\nheaders = {{ Authorization = \"Bearer s3cret\" }}\n{extra}",
+        app.uri()
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+#[tokio::test]
+async fn running_application_becomes_a_release() {
+    let app = MockServer::start().await;
+    let sbom = cyclonedx("com.example", "orders", "2.1.0");
+    actuator(&app, sbom.clone()).await;
+    // No Maven repository: everything comes from the actuator.
+    let server = start(None, |_| {}).await;
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+    let client = server.client();
+
+    let found = client
+        .discover_by_purl("pkg:maven/com.example/orders@2.1.0")
+        .await
+        .unwrap();
+    let release = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    assert_eq!(release.release.product_name.as_deref(), Some("com.example:orders"));
+    let artifacts = &release.latest_collection.artifacts;
+    let formats: Vec<_> = artifacts.iter().map(|a| a.formats[0].media_type.as_str()).collect();
+    assert_eq!(formats, ["application/vnd.cyclonedx+json", "application/spdx+json"]);
+
+    let component = client.get_component(release.release.components[0].uuid).await.unwrap();
+    assert_eq!(component.name, "orders (actuator)");
+    let component_release = client
+        .get_component_release(release.release.components[0].release.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        component_release.release.distributions.is_empty(),
+        "actuator URLs are not published"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("sbom.json");
+    let format = &artifacts[0].formats[0];
+    client
+        .download_artifact_content(
+            artifacts[0].uuid,
+            &dest,
+            &format.media_type,
+            None,
+            &DownloadOptions::new().verify(format.checksums.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), sbom);
+
+    // Polling again (same version) replaces the content in place, keeping UUIDs.
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+    let again = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    assert_eq!(again.latest_collection.artifacts, *artifacts);
+}
+
+#[tokio::test]
+async fn reported_release_is_not_looked_up_in_the_repository() {
+    let app = MockServer::start().await;
+    actuator(&app, cyclonedx("com.example", "orders", "2.1.0")).await;
+    let repo = MockServer::start().await;
+    let server = start(Some(&repo), |_| {}).await;
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+
+    let found = server
+        .client()
+        .discover_by_purl("pkg:maven/com.example/orders@2.1.0")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(repo.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn configured_purl_names_a_non_maven_product() {
+    let app = MockServer::start().await;
+    actuator(&app, cyclonedx("com.example", "orders", "2.1.0")).await;
+    let server = start(None, |_| {}).await;
+    server
+        .resolver
+        .poll_target(&target(&app, "purl = \"pkg:generic/acme-orders\""))
+        .await
+        .unwrap();
+
+    let products = server
+        .client()
+        .search_products(&IdentifierType::Purl, "pkg:generic/acme-orders", &PageOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(products.results.len(), 1);
+    // The version still comes from the SBOM.
+    let found = server
+        .client()
+        .discover_by_purl("pkg:generic/acme-orders@2.1.0")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[tokio::test]
+async fn sbom_without_identity_is_refused() {
+    let app = MockServer::start().await;
+    actuator(&app, br#"{"bomFormat":"CycloneDX","specVersion":"1.6"}"#.to_vec()).await;
+    let server = start(None, |_| {}).await;
+    let err = server.resolver.poll_target(&target(&app, "")).await.unwrap_err();
+    assert!(err.to_string().contains("set `purl`"), "{err}");
+}
+
+#[tokio::test]
+async fn unreachable_or_unauthorised_target_fails() {
+    let app = MockServer::start().await;
+    actuator(&app, cyclonedx("com.example", "orders", "2.1.0")).await;
+    let server = start(None, |_| {}).await;
+    let mut t = target(&app, "");
+    t.headers.clear();
+    assert!(server.resolver.poll_target(&t).await.is_err());
+}

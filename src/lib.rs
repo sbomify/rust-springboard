@@ -1,0 +1,46 @@
+//! A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) 1.0.0
+//! server for the SBOMs Spring Boot applications carry.
+//!
+//! Since Spring Boot 3.3, a build with the CycloneDX plugin embeds the application's SBOM in its uber
+//! jar at `META-INF/sbom/application.cdx.json`, names it in the manifest (`Sbom-Location`,
+//! `Sbom-Format`), and serves it at runtime from `/actuator/sbom`. This crate makes those SBOMs
+//! discoverable through TEA, from two sources:
+//!
+//! - **Maven repositories.** Give it `pkg:maven/com.example/app@1.0.0` and it range-reads the jar's
+//!   central directory, manifest and `META-INF/sbom/` members from the repository, a few KB per jar.
+//! - **Actuator endpoints.** Running applications listed in a targets file are polled at
+//!   `/actuator/sbom`.
+//!
+//! It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), built on the
+//! [`libtea`] models.
+//!
+//! | Module | Contents | pypi-tea |
+//! |---|---|---|
+//! | [`app`] | axum router: TEA endpoints, `/.well-known/tea`, `/healthz` | `app.py`, `routes/tea.py` |
+//! | [`config`] | Settings from `SPRINGBOARD_*` variables, actuator targets file | `config.py` |
+//! | [`store`] | SQLite storage | `db.py`, `store.py` |
+//! | [`resolver`] | Bounded, single-flight on-demand resolution | `lookup.py`, `jobs.py`, `worker.py` |
+//! | [`ingest`] | Resolve one jar or actuator target into stored records | `ingest.py` |
+//! | [`tea`] | Pure builders from stored records to [`libtea`] models | `tea.py` |
+//! | [`maven`], [`actuator`], [`zip`], [`jar`], [`sbom_format`], [`purl`], [`uuids`] | Upstream clients and parsers | `services/` |
+
+pub mod actuator;
+pub mod app;
+pub mod config;
+pub mod ingest;
+pub mod jar;
+pub mod maven;
+pub mod models;
+pub mod purl;
+pub mod resolver;
+pub mod sbom_format;
+pub mod store;
+pub mod tea;
+pub mod uuids;
+pub mod zip;
+
+/// The TEA specification version this server implements.
+pub const TEA_VERSION: &str = "1.0.0";
+
+/// `User-Agent` sent upstream.
+pub const USER_AGENT: &str = concat!("rust-springboard/", env!("CARGO_PKG_VERSION"));
