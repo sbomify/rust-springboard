@@ -1,11 +1,13 @@
-//! Resolving Spring Boot jars from a Maven repository, end to end through the libtea client.
+//! Resolving Spring Boot jars from a Maven repository, end to end through libtea-client.
 
 mod common;
 
 use std::time::Duration;
 
 use common::{cyclonedx, publish, sha256_hex, spring_boot_jar, start};
-use libtea::{ArtifactType, ChecksumAlgorithm, DownloadOptions, Error, ErrorType, IdentifierType, PageOptions};
+use libtea_client::{ClientError, FileDownloadOptions};
+use libtea_core::enums::{ArtifactType, IdentifierType, TeaErrorCode};
+use libtea_core::{ChecksumAlgorithm, IntegrityOutcome, ListParams, Purl, Tei};
 use wiremock::MockServer;
 
 const JAR: &str = "com/example/demo/1.0.0/demo-1.0.0.jar";
@@ -18,16 +20,16 @@ async fn discovers_and_downloads_the_embedded_sbom() {
     let jar = spring_boot_jar(Some(&sbom));
     publish(&repo, JAR, jar.clone(), true, Duration::ZERO).await;
     let server = start(Some(&repo), |_| {}).await;
-    let client = server.client();
+    let service = server.service();
 
-    let found = client.discover_by_purl(PURL).await.unwrap();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].servers[0].root_url, server.root);
 
-    let release = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.release.product_name.as_deref(), Some("com.example:demo"));
     assert_eq!(release.release.version, "1.0.0");
-    assert_eq!(release.release.identifiers[0].id_value, PURL);
+    assert_eq!(release.release.identifiers.as_ref().unwrap()[0].id_value, PURL);
     assert_eq!(
         release.release.release_date.unwrap().to_string(),
         "2024-06-05T10:00:00Z",
@@ -40,10 +42,11 @@ async fn discovers_and_downloads_the_embedded_sbom() {
     let format = &artifacts[0].formats[0];
     assert_eq!(format.media_type, "application/vnd.cyclonedx+json");
     assert_eq!(format.url, None, "the server hosts the content");
-    assert_eq!(format.checksums[0].value, sha256_hex(&sbom));
+    let checksums = format.checksums.as_deref().unwrap();
+    assert_eq!(checksums[0].hex_value(), sha256_hex(&sbom));
 
     // The component is the jar, with its download and the repository's checksum.
-    let component_release = client
+    let component_release = service
         .get_component_release(release.release.components[0].release.unwrap())
         .await
         .unwrap();
@@ -51,23 +54,31 @@ async fn discovers_and_downloads_the_embedded_sbom() {
         component_release.release.component_name.as_deref(),
         Some("demo-1.0.0.jar")
     );
-    let dist = &component_release.release.distributions[0];
+    let dist = &component_release.release.distributions.as_ref().unwrap()[0];
     assert_eq!(
         dist.url.as_deref(),
         Some(format!("{}/maven2/{JAR}", repo.uri()).as_str())
     );
-    assert_eq!(dist.checksums[0].algorithm, ChecksumAlgorithm::Sha256);
-    assert_eq!(dist.checksums[0].value, sha256_hex(&jar));
+    let dist_checksums = dist.checksums.as_deref().unwrap();
+    assert_eq!(*dist_checksums[0].algorithm(), ChecksumAlgorithm::Sha256);
+    assert_eq!(dist_checksums[0].hex_value(), sha256_hex(&jar));
     assert_eq!(component_release.latest_collection.artifacts, *artifacts);
 
     // Download through the TEA API, verified against the advertised checksum.
     let dir = tempfile::tempdir().unwrap();
     let sbom_path = dir.path().join("sbom.json");
-    let options = DownloadOptions::new().verify(format.checksums.clone());
-    client
-        .download_artifact_content(artifacts[0].uuid, &sbom_path, &format.media_type, Some(1), &options)
+    let downloaded = service
+        .download_artifact_to_file(
+            artifacts[0].uuid,
+            1,
+            Some(&format.media_type),
+            checksums,
+            &sbom_path,
+            &FileDownloadOptions::new(),
+        )
         .await
         .unwrap();
+    assert_eq!(downloaded.download.integrity.outcome, IntegrityOutcome::Verified);
     assert_eq!(std::fs::read(&sbom_path).unwrap(), sbom);
 
     // Only ranges of the jar crossed the wire, never the whole file.
@@ -83,7 +94,7 @@ async fn discovers_and_downloads_the_embedded_sbom() {
 
     // A second lookup is answered from the store.
     let before = repo.received_requests().await.unwrap().len();
-    client.discover_by_purl(PURL).await.unwrap();
+    service.discover_identifier(None, Some(PURL)).await.unwrap();
     assert_eq!(repo.received_requests().await.unwrap().len(), before);
 }
 
@@ -94,10 +105,10 @@ async fn reads_whole_jars_from_repositories_without_range() {
     publish(&repo, JAR, spring_boot_jar(Some(&sbom)), false, Duration::ZERO).await;
     let server = start(Some(&repo), |_| {}).await;
 
-    let found = server.client().discover_by_purl(PURL).await.unwrap();
-    let collection = server
-        .client()
-        .get_product_release_collection_latest(found[0].product_release_uuid)
+    let service = server.service();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let collection = service
+        .get_latest_product_release_collection(found[0].product_release)
         .await
         .unwrap();
     assert_eq!(collection.artifacts.len(), 1);
@@ -109,12 +120,9 @@ async fn refuses_whole_jars_over_the_limit() {
     publish(&repo, JAR, spring_boot_jar(Some(b"{}")), false, Duration::ZERO).await;
     let server = start(Some(&repo), |s| s.max_archive_bytes = 1024).await;
 
-    let found = server.client().discover_by_purl(PURL).await.unwrap();
-    let release = server
-        .client()
-        .get_product_release(found[0].product_release_uuid)
-        .await
-        .unwrap();
+    let service = server.service();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.latest_collection.artifacts, []);
 }
 
@@ -124,12 +132,9 @@ async fn jar_without_an_sbom_is_a_release_with_no_artifacts() {
     publish(&repo, JAR, spring_boot_jar(None), true, Duration::ZERO).await;
     let server = start(Some(&repo), |_| {}).await;
 
-    let found = server.client().discover_by_purl(PURL).await.unwrap();
-    let release = server
-        .client()
-        .get_product_release(found[0].product_release_uuid)
-        .await
-        .unwrap();
+    let service = server.service();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.release.components.len(), 1);
     assert_eq!(release.latest_collection.artifacts, []);
 }
@@ -147,12 +152,9 @@ async fn corrupt_jar_is_stored_with_no_artifacts() {
     .await;
     let server = start(Some(&repo), |_| {}).await;
 
-    let found = server.client().discover_by_purl(PURL).await.unwrap();
-    let release = server
-        .client()
-        .get_product_release(found[0].product_release_uuid)
-        .await
-        .unwrap();
+    let service = server.service();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.latest_collection.artifacts, []);
 }
 
@@ -160,21 +162,15 @@ async fn corrupt_jar_is_stored_with_no_artifacts() {
 async fn unknown_release_is_404_and_remembered() {
     let repo = MockServer::start().await;
     let server = start(Some(&repo), |_| {}).await;
-    let client = server.client();
+    let service = server.service();
 
-    let err = client.discover_by_purl(PURL).await.unwrap_err();
+    let err = service.discover_identifier(None, Some(PURL)).await.unwrap_err();
     assert!(
-        matches!(
-            err,
-            Error::NotFound {
-                error_type: Some(ErrorType::ObjectUnknown),
-                ..
-            }
-        ),
+        matches!(&err, ClientError::Unresolved { error, .. } if error == TeaErrorCode::ObjectUnknown.as_str()),
         "{err:?}"
     );
     let before = repo.received_requests().await.unwrap().len();
-    assert!(client.discover_by_purl(PURL).await.is_err());
+    assert!(service.discover_identifier(None, Some(PURL)).await.is_err());
     assert_eq!(
         repo.received_requests().await.unwrap().len(),
         before,
@@ -183,7 +179,7 @@ async fn unknown_release_is_404_and_remembered() {
 
     // Not Maven, not versioned, not a PURL: nothing to find, and the repository isn't asked.
     for purl in ["pkg:pypi/requests@2.0", "pkg:maven/com.example/demo", "nonsense"] {
-        assert!(client.discover_by_purl(purl).await.is_err(), "{purl}");
+        assert!(service.discover_identifier(None, Some(purl)).await.is_err(), "{purl}");
     }
     assert_eq!(repo.received_requests().await.unwrap().len(), before);
 }
@@ -211,7 +207,7 @@ async fn slow_resolution_answers_503_then_completes() {
     // The resolution carried on without the client and stored its result.
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(found) = server.client().discover_by_purl(PURL).await {
+        if let Ok(found) = server.service().discover_identifier(None, Some(PURL)).await {
             assert_eq!(found.len(), 1);
             return;
         }
@@ -256,19 +252,23 @@ async fn classifier_selects_its_own_component() {
     )
     .await;
     let server = start(Some(&repo), |_| {}).await;
-    let client = server.client();
+    let service = server.service();
 
     let exec = format!("{PURL}?classifier=exec");
-    let components = client
-        .search_components(&IdentifierType::Purl, &exec, &PageOptions::new())
+    let components = service
+        .query_components(
+            &ListParams::default()
+                .with_id_type(IdentifierType::Purl)
+                .with_id_value(&exec),
+        )
         .await
         .unwrap();
     assert_eq!(components.results.len(), 1);
     assert_eq!(components.results[0].name, "demo-1.0.0-exec.jar");
 
     // The plain jar joins the same product release as a second component.
-    let found = client.discover_by_purl(PURL).await.unwrap();
-    let release = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.release.components.len(), 2);
     assert_eq!(release.latest_collection.artifacts.len(), 1);
 }
@@ -286,18 +286,22 @@ async fn discovery_by_tei() {
     .await;
     let server = start(Some(&repo), |_| {}).await;
 
-    let tei = libtea::purl_tei("tea.example.com", PURL).unwrap();
-    let found = server.client().discover_by_tei(&tei).await.unwrap();
+    let service = server.service();
+
+    let tei = Tei::from_purl("tea.example.com", &Purl::parse(PURL).unwrap()).unwrap();
+    let found = service.discover_identifier(Some(tei.as_str()), None).await.unwrap();
     assert_eq!(
-        found[0].product_release_uuid,
-        server.client().discover_by_purl(PURL).await.unwrap()[0].product_release_uuid
+        found[0].product_release,
+        service.discover_identifier(None, Some(PURL)).await.unwrap()[0].product_release
     );
 
     // A TEI of another type names nothing here.
-    let err = server
-        .client()
-        .discover_by_tei("tei://tea.example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1")
+    let err = service
+        .discover_identifier(
+            Some("tei://tea.example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1"),
+            None,
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
+    assert!(matches!(err, ClientError::Unresolved { .. }), "{err:?}");
 }

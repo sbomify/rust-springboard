@@ -13,7 +13,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use libtea::{ErrorResponse, ErrorType, IdentifierType, Page, TeaEndpoint, TeaWellKnown, parse_tei, purl_from_tei};
+use libtea_core::discovery::WellKnownEndpoint;
+use libtea_core::enums::{IdentifierType, TeaErrorCode as ErrorType};
+use libtea_core::{ApiVersion, Page, TeaErrorBody, Tei, WellKnownDocument};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -138,7 +140,9 @@ impl From<LookupError> for ApiError {
 }
 
 fn error_body(status: StatusCode, error: ErrorType, message: Option<String>) -> Response {
-    (status, axum::Json(ErrorResponse { error, message })).into_response()
+    let mut body = TeaErrorBody::new(error);
+    body.message = message;
+    (status, axum::Json(body)).into_response()
 }
 
 impl IntoResponse for ApiError {
@@ -214,7 +218,7 @@ impl ListParams {
         };
         let id = match (params.get("idType"), params.get("idValue")) {
             (Some(t), Some(v)) if searchable && !v.is_empty() => {
-                let id_type = IdentifierType::from(t.as_str());
+                let id_type = IdentifierType::from_wire(t);
                 if matches!(id_type, IdentifierType::Other(_)) {
                     return Err(ApiError::invalid(
                         "idType must be CPE, TEI, PURL or COMPLIANCE_DOCUMENT",
@@ -273,11 +277,7 @@ fn cursor(token: Option<&str>, state: &Value) -> ApiResult<Option<Value>> {
 
 fn page<T: Serialize>(results: Vec<T>, state: &Value, next: Option<Value>) -> ApiResult {
     let next_page_token = next.map(|c| URL_SAFE_NO_PAD.encode(json!({"q": state, "c": c}).to_string()));
-    json(&Page {
-        has_next: next_page_token.is_some(),
-        next_page_token,
-        results,
-    })
+    json(&Page::new(results, next_page_token.is_some(), next_page_token))
 }
 
 /// One page of a list held in memory; the cursor is an offset.
@@ -408,14 +408,10 @@ async fn component_of(state: &AppState, uuid: &str, kind: EntityKind) -> ApiResu
 // --- discovery and health ---
 
 async fn well_known(State(state): State<AppState>) -> ApiResult {
-    json(&TeaWellKnown {
-        schema_version: 1,
-        endpoints: vec![TeaEndpoint {
-            url: state.settings.server_root_url.clone(),
-            versions: vec![TEA_VERSION.to_owned()],
-            priority: Some(1.0),
-        }],
-    })
+    let version = ApiVersion::parse(TEA_VERSION).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let endpoint = WellKnownEndpoint::new(state.settings.server_root_url.clone(), vec![version])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    json(&WellKnownDocument::new(vec![endpoint]).map_err(|e| ApiError::Internal(e.to_string()))?)
 }
 
 async fn healthz(State(state): State<AppState>) -> ApiResult {
@@ -426,14 +422,12 @@ async fn healthz(State(state): State<AppState>) -> ApiResult {
 async fn discovery(State(state): State<AppState>, Query(params): Params) -> ApiResult {
     let purl = match (params.get("tei"), params.get("purl")) {
         (Some(tei), None) => {
-            let tei_type = parse_tei(tei)
-                .map_err(|_| ApiError::invalid("not a valid TEI"))?
-                .tei_type;
-            if tei_type != "purl" {
-                // Only purl TEIs name something this server can look up.
-                return Err(ApiError::unknown());
-            }
-            purl_from_tei(tei).map_err(|_| ApiError::invalid("not a valid purl TEI"))?
+            let tei = Tei::parse(tei).map_err(|_| ApiError::invalid("not a valid TEI"))?;
+            // Only purl TEIs name something this server can look up.
+            let purl = tei.purl().ok_or_else(ApiError::unknown)?;
+            purl.map_err(|_| ApiError::invalid("not a valid purl TEI"))?
+                .as_str()
+                .to_owned()
         }
         (None, Some(purl)) => purl.clone(),
         _ => return Err(ApiError::invalid("give exactly one of tei and purl")),
@@ -501,18 +495,19 @@ async fn get_product(State(state): State<AppState>, Path(uuid): Path<String>) ->
     json(&tea::product(&product.0, &product.1))
 }
 
-fn sort_releases(releases: &mut [libtea::ProductRelease], field: &str, desc: bool) {
+fn sort_releases(releases: &mut [libtea_core::ProductRelease], field: &str, desc: bool) {
     releases.sort_by(|a, b| {
         let ord = match field {
             "version" => a.version.cmp(&b.version),
             // Undated releases sort after dated ones ascending, before them descending.
-            "releaseDate" => match (a.release_date, b.release_date) {
-                (Some(x), Some(y)) => x.cmp(&y),
+            // Every timestamp here is whole UTC seconds in one format, so text order is time order.
+            "releaseDate" => match (&a.release_date, &b.release_date) {
+                (Some(x), Some(y)) => x.as_str().cmp(y.as_str()),
                 (x, y) => y.is_some().cmp(&x.is_some()),
             },
-            _ => a.created_date.cmp(&b.created_date),
+            _ => a.created_date.as_str().cmp(b.created_date.as_str()),
         };
-        let ord = ord.then_with(|| a.uuid.cmp(&b.uuid));
+        let ord = ord.then_with(|| a.uuid.as_tea_uuid().as_uuid().cmp(b.uuid.as_tea_uuid().as_uuid()));
         if desc { ord.reverse() } else { ord }
     });
 }
@@ -612,8 +607,8 @@ async fn query_components(State(state): State<AppState>, uri: Uri, Query(params)
             .await?
             .map(|(_, components)| components.iter().map(tea::component).collect())
             .unwrap_or_default();
-        found.sort_by(|a: &libtea::Component, b| {
-            let ord = (&a.name, a.uuid).cmp(&(&b.name, b.uuid));
+        found.sort_by(|a: &libtea_core::Component, b| {
+            let ord = (&a.name, a.uuid.as_tea_uuid().as_uuid()).cmp(&(&b.name, b.uuid.as_tea_uuid().as_uuid()));
             if params.desc { ord.reverse() } else { ord }
         });
         return window(found, &params, &page_state);
@@ -663,8 +658,8 @@ async fn query_component_releases(State(state): State<AppState>, uri: Uri, Query
             .map(|(_, components)| components.iter().map(tea::component_release).collect())
             .unwrap_or_default();
         // Releases of one search share every sort field but the uuid.
-        found.sort_by(|a: &libtea::ComponentRelease, b| {
-            let ord = a.uuid.cmp(&b.uuid);
+        found.sort_by(|a: &libtea_core::ComponentRelease, b| {
+            let ord = a.uuid.as_tea_uuid().as_uuid().cmp(b.uuid.as_tea_uuid().as_uuid());
             if params.desc { ord.reverse() } else { ord }
         });
         return window(found, &params, &page_state);

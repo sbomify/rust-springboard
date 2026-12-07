@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-rust-springboard is a [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) 1.0.0 server for the SBOMs Spring Boot (3.3+) embeds in its jars (`META-INF/sbom/`, named by the manifest's `Sbom-Location`) and serves from `/actuator/sbom`. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea) and builds its responses from the [libtea](https://github.com/sbomify/rust-libtea) models.
+rust-springboard is a [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) 1.0.0 server for the SBOMs Spring Boot (3.3+) embeds in its jars (`META-INF/sbom/`, named by the manifest's `Sbom-Location`) and serves from `/actuator/sbom`. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea) and builds its responses from the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
 
 ## Commands
 
@@ -32,7 +32,7 @@ config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py:
 store.rs       All SQL. One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
 resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
 ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
-tea.rs         Pure builders from records to libtea models                   (py: tea.py)
+tea.rs         Pure builders from records to libtea-core models                (py: tea.py)
 maven.rs       Repository client: suffix-range open, RemoteSource, checksums (py: services/pypi.py, wheel_reader.py)
 zip.rs         ZIP reader over a ByteSource (ranges or in-memory), ZIP64, CRC check
 jar.rs         Manifest parsing, which members are SBOMs
@@ -53,11 +53,12 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - `FetchError` (network, 5xx, misbehaving server) is never stored; a corrupt jar is stored with `error` set; a 404 is remembered in `missing`.
 - PURL qualifiers never choose the host: `repository_url` is ignored.
 - Never use `chrono` (unmaintained); timestamps are `jiff`.
-- `libtea` is a git dependency pinned by `rev`, allowed in `deny.toml`; switch to crates.io once it is published.
+- `libtea-core` (and the dev-dependency `libtea-client`) come from the git branch of sbomify/libtea-rs#118, which adds the model constructors; `Cargo.lock` pins the commit and `deny.toml` allows the source. Switch to crates.io once a release has the constructors.
+- libtea-core models are `#[non_exhaustive]`: build them with `new(...)` and set optional fields afterwards, never with struct literals.
 
 ## Testing
 
-`tests/common` builds Spring Boot-shaped jars with the `zip` crate, serves them from a wiremock repository that honours `Range` (`RangeFile`), starts the real server on an ephemeral port over an in-memory store, and drives it with the libtea client. Tests never touch the network.
+`tests/common` builds Spring Boot-shaped jars with the `zip` crate, serves them from a wiremock repository that honours `Range` (`RangeFile`), starts the real server on an ephemeral port over an in-memory store, and drives it with `libtea-client` (a `Service` restricted to the test server by `DestinationPolicy::allow_origin`). Tests never touch the network.
 
 ## Design docs
 

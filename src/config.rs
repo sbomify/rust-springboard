@@ -99,7 +99,8 @@ impl Settings {
             s.database_path = PathBuf::from(v);
         }
         if let Some((name, v)) = get("SERVER_ROOT_URL") {
-            Url::parse(&v).map_err(|e| invalid(&name, e))?;
+            // The root advertised in /discovery and .well-known/tea, so it must be a TEA API root.
+            libtea_core::parse_api_base(v.trim_end_matches('/')).map_err(|e| invalid(&name, e))?;
             v.trim_end_matches('/').clone_into(&mut s.server_root_url);
         }
         if let Some((name, v)) = get("BIND") {

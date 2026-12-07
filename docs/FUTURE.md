@@ -12,7 +12,7 @@ What pypi-tea does that rust-springboard doesn't yet, and other things left out 
 - **Scheduled refresh**: re-checking known products for new versions (`maven-metadata.xml`) and backfill.
 - **Separate API and worker processes** over a shared jobs table. Here, resolution runs in-process, bounded by a semaphore and the pending limit; a restart loses in-flight resolutions (lookups simply start them again).
 - **Deployment files** (systemd units, setup script), and a container image.
-- **libtea conformance suite** run against the server: rust-libtea does not have one yet (see its `docs/FUTURE.md`).
+- **A TEA conformance suite** run against the server: libtea-rs's `libtea conformance` reports on the client, it does not check a server.
 
 ## Other
 

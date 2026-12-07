@@ -1,6 +1,6 @@
 //! Stored records: what the resolver writes and the TEA builders read.
 
-use libtea::ChecksumAlgorithm;
+use libtea_core::ChecksumAlgorithm;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

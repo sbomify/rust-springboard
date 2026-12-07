@@ -3,7 +3,7 @@
 [![CI](https://github.com/sbomify/rust-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rust-springboard/actions/workflows/ci.yaml)
 [![License](https://img.shields.io/github/license/sbomify/rust-springboard.svg)](https://github.com/sbomify/rust-springboard/blob/master/LICENSE)
 
-A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea](https://github.com/sbomify/rust-libtea) models.
+A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
 
 Since [Spring Boot 3.3](https://spring.io/blog/2024/05/24/sbom-support-in-spring-boot-3-3/), a build with the CycloneDX plugin embeds the application's SBOM in its uber jar and names it in the manifest:
 
@@ -137,13 +137,20 @@ curl "http://localhost:8000/v1.0.0/discovery?purl=pkg:maven/com.example/orders@2
 curl "http://localhost:8000/v1.0.0/products?idType=PURL&idValue=pkg:maven/com.example/orders"
 ```
 
-Or with libtea:
+Or with [`libtea-client`](https://github.com/sbomify/libtea-rs):
 
 ```rust
-let client = libtea::TeaClient::new("http://localhost:8000/v1.0.0")?;
-let found = client.discover_by_purl("pkg:maven/com.example/orders@2.1.0").await?;
-let release = client.get_product_release(found[0].product_release_uuid).await?;
+use libtea_client::Client;
+use libtea_client::core::{DestinationPolicy, url::Url};
+
+let root = Url::parse("http://localhost:8000")?;
+let client = Client::builder().destination_policy(DestinationPolicy::allow_origin(&root)?).build()?;
+let service = client.service(root.as_str(), "1.0.0")?;
+let found = service.discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0")).await?;
+let release = service.get_product_release(found[0].product_release).await?;
 ```
+
+`DestinationPolicy::allow_origin` is only needed for a local `http` server: by default the client talks to public HTTPS hosts only.
 
 ## Data model
 
@@ -166,13 +173,13 @@ cargo fmt --all
 cargo deny check
 ```
 
-The integration tests run the real server against a fake Maven repository (wiremock, with `Range` support) and fake actuators, and drive it with the libtea client.
+The integration tests run the real server against a fake Maven repository (wiremock, with `Range` support) and fake actuators, and drive it with `libtea-client`.
 
 MSRV is Rust 1.89, set by rusqlite.
 
 ### libtea dependency
 
-`libtea` is not on crates.io yet, so `Cargo.toml` pins it to a git revision of [sbomify/rust-libtea](https://github.com/sbomify/rust-libtea) (the merge of its first PR), and `deny.toml` allows that git source. Once libtea is published, switch the dependency to the crates.io version and drop the `allow-git` entry.
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are not released yet, so `Cargo.toml` takes both crates from that PR's branch (`Cargo.lock` pins the commit) and `deny.toml` allows that git source. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
 
 ## License
 

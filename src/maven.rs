@@ -6,7 +6,7 @@
 //! first request with the whole file, which is read into memory up to
 //! [`Settings::max_archive_bytes`](crate::config::Settings::max_archive_bytes).
 
-use libtea::ChecksumAlgorithm;
+use libtea_core::ChecksumAlgorithm;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, LAST_MODIFIED, RANGE};
 use url::Url;

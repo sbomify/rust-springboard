@@ -3,7 +3,9 @@
 mod common;
 
 use common::{cyclonedx, spdx, start};
-use libtea::{DownloadOptions, IdentifierType, PageOptions};
+use libtea_client::FileDownloadOptions;
+use libtea_core::enums::IdentifierType;
+use libtea_core::{IntegrityOutcome, ListParams};
 use rust_springboard::config::parse_targets;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -45,47 +47,52 @@ async fn running_application_becomes_a_release() {
     // No Maven repository: everything comes from the actuator.
     let server = start(None, |_| {}).await;
     server.resolver.poll_target(&target(&app, "")).await.unwrap();
-    let client = server.client();
+    let service = server.service();
 
-    let found = client
-        .discover_by_purl("pkg:maven/com.example/orders@2.1.0")
+    let found = service
+        .discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0"))
         .await
         .unwrap();
-    let release = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(release.release.product_name.as_deref(), Some("com.example:orders"));
     let artifacts = &release.latest_collection.artifacts;
     let formats: Vec<_> = artifacts.iter().map(|a| a.formats[0].media_type.as_str()).collect();
     assert_eq!(formats, ["application/vnd.cyclonedx+json", "application/spdx+json"]);
 
-    let component = client.get_component(release.release.components[0].uuid).await.unwrap();
+    let component = service.get_component(release.release.components[0].uuid).await.unwrap();
     assert_eq!(component.name, "orders (actuator)");
-    let component_release = client
+    let component_release = service
         .get_component_release(release.release.components[0].release.unwrap())
         .await
         .unwrap();
     assert!(
-        component_release.release.distributions.is_empty(),
+        component_release
+            .release
+            .distributions
+            .as_ref()
+            .is_none_or(Vec::is_empty),
         "actuator URLs are not published"
     );
 
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("sbom.json");
     let format = &artifacts[0].formats[0];
-    client
-        .download_artifact_content(
+    let downloaded = service
+        .download_latest_artifact_to_file(
             artifacts[0].uuid,
+            Some(&format.media_type),
+            format.checksums.as_deref().unwrap(),
             &dest,
-            &format.media_type,
-            None,
-            &DownloadOptions::new().verify(format.checksums.clone()),
+            &FileDownloadOptions::new(),
         )
         .await
         .unwrap();
+    assert_eq!(downloaded.download.integrity.outcome, IntegrityOutcome::Verified);
     assert_eq!(std::fs::read(&dest).unwrap(), sbom);
 
     // Polling again (same version) replaces the content in place, keeping UUIDs.
     server.resolver.poll_target(&target(&app, "")).await.unwrap();
-    let again = client.get_product_release(found[0].product_release_uuid).await.unwrap();
+    let again = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(again.latest_collection.artifacts, *artifacts);
 }
 
@@ -98,8 +105,8 @@ async fn reported_release_is_not_looked_up_in_the_repository() {
     server.resolver.poll_target(&target(&app, "")).await.unwrap();
 
     let found = server
-        .client()
-        .discover_by_purl("pkg:maven/com.example/orders@2.1.0")
+        .service()
+        .discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0"))
         .await
         .unwrap();
     assert_eq!(found.len(), 1);
@@ -117,16 +124,19 @@ async fn configured_purl_names_a_non_maven_product() {
         .await
         .unwrap();
 
-    let products = server
-        .client()
-        .search_products(&IdentifierType::Purl, "pkg:generic/acme-orders", &PageOptions::new())
+    let service = server.service();
+    let products = service
+        .query_products(
+            &ListParams::default()
+                .with_id_type(IdentifierType::Purl)
+                .with_id_value("pkg:generic/acme-orders"),
+        )
         .await
         .unwrap();
     assert_eq!(products.results.len(), 1);
     // The version still comes from the SBOM.
-    let found = server
-        .client()
-        .discover_by_purl("pkg:generic/acme-orders@2.1.0")
+    let found = service
+        .discover_identifier(None, Some("pkg:generic/acme-orders@2.1.0"))
         .await
         .unwrap();
     assert_eq!(found.len(), 1);

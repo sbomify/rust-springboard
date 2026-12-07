@@ -2,11 +2,15 @@
 
 #![allow(dead_code)]
 
+use std::future::Future;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use libtea::{TeaClient, TeaClientBuilder};
+use futures_util::TryStreamExt;
+use libtea_client::{Client, ClientError, Limits, PageFollowLimits, PageFollowStop, Service, follow_pages};
+use libtea_core::enums::TeaErrorCode;
+use libtea_core::{DestinationPolicy, ListParams, Page};
 use rust_springboard::app::{self, AppState};
 use rust_springboard::config::Settings;
 use rust_springboard::maven::MavenRepository;
@@ -144,18 +148,55 @@ impl TestServer {
         format!("{}/v1.0.0", self.root)
     }
 
-    pub fn client(&self) -> TeaClient {
-        builder().build(&self.base()).unwrap()
+    /// A libtea-client `Service` bound to this server's `/v1.0.0` API.
+    pub fn service(&self) -> Service {
+        client(&self.root).service(&self.root, "1.0.0").unwrap()
     }
 }
 
-/// A client suited to a local server: plaintext HTTP, no retries, private addresses allowed.
-pub fn builder() -> TeaClientBuilder {
-    TeaClient::builder()
-        .max_retries(0)
-        .backoff(Duration::from_millis(1))
-        .timeout(Duration::from_secs(10))
-        .allow_private_ips(true)
+/// A client suited to a local server: plaintext HTTP to its origin only, no retries, no proxies.
+pub fn client(root: &str) -> Client {
+    Client::builder()
+        .limits(
+            Limits::default()
+                .with_max_retries(0)
+                .with_initial_backoff(Duration::from_millis(1))
+                .with_request_timeout(Duration::from_secs(10))
+                .with_download_timeout(Duration::from_secs(10)),
+        )
+        .destination_policy(DestinationPolicy::allow_origin(&Url::parse(root).unwrap()).unwrap())
+        .ignore_env_proxies(true)
+        .build()
+        .unwrap()
+}
+
+/// Every item of a paged list, followed with `follow_pages` until the server reports the last page.
+pub async fn all_pages<T, S, F, Fut>(params: ListParams<S>, mut fetch: F) -> Vec<T>
+where
+    T: Send + 'static,
+    S: Clone + Send + 'static,
+    F: FnMut(ListParams<S>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Page<T>, ClientError>> + Send + 'static,
+{
+    let pages: Vec<_> = follow_pages(params, PageFollowLimits::default(), move |p| Box::pin(fetch(p)))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        pages.last().and_then(|p| p.stop.clone()),
+        Some(PageFollowStop::Exhausted)
+    );
+    pages.into_iter().flat_map(|p| p.page.results).collect()
+}
+
+/// The HTTP status and TEA error code of a failed API call (`ClientError::Api`).
+pub fn api_error(err: &ClientError) -> Option<(u16, Option<TeaErrorCode>)> {
+    match err {
+        ClientError::Api { status, tea_error, .. } => {
+            Some((*status, tea_error.as_deref().map(TeaErrorCode::from_wire)))
+        }
+        _ => None,
+    }
 }
 
 /// Start a server over an in-memory store, reading Maven archives from `maven` (a mock server's

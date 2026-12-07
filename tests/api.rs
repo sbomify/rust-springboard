@@ -4,9 +4,12 @@ mod common;
 
 use std::time::Duration;
 
-use common::{cyclonedx, publish, spring_boot_jar, start};
-use futures_util::TryStreamExt;
-use libtea::{Error, ErrorType, IdentifierType, PageOptions, SortOrder};
+use common::{all_pages, api_error, cyclonedx, publish, spring_boot_jar, start};
+use libtea_client::{ArtifactFetch, CleFetch, ClientError, SignatureFetch};
+use libtea_core::enums::{
+    CollectionSort, ComponentSort, IdentifierType, ProductSort, ReleaseSort, SortOrder, TeaErrorCode,
+};
+use libtea_core::{ArtifactId, ComponentId, IntegrityOutcome, ListParams, Page, Product, ProductId, ProductReleaseId};
 use wiremock::MockServer;
 
 async fn catalog() -> (MockServer, common::TestServer) {
@@ -29,7 +32,7 @@ async fn catalog() -> (MockServer, common::TestServer) {
         "pkg:maven/com.example/alpha@2.0",
         "pkg:maven/com.example/gamma@0.1",
     ] {
-        server.client().discover_by_purl(purl).await.unwrap();
+        server.service().discover_identifier(None, Some(purl)).await.unwrap();
     }
     (repo, server)
 }
@@ -57,96 +60,131 @@ async fn well_known() {
 #[tokio::test]
 async fn products_page_by_name() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let first = client.list_products(&PageOptions::new().page_size(2)).await.unwrap();
+    let service = server.service();
+    let mut query = ListParams::<ProductSort>::default().with_page_size(2);
+    let first = service.query_products(&query).await.unwrap();
     let names: Vec<_> = first.results.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["com.example:alpha", "com.example:beta"]);
     assert!(first.has_next);
-    let second = client
-        .list_products(
-            &PageOptions::new()
-                .page_size(2)
-                .page_token(first.next_page_token.unwrap()),
-        )
-        .await
-        .unwrap();
+    query.page_token = first.next_page_token;
+    let second = service.query_products(&query).await.unwrap();
     assert_eq!(second.results.len(), 1);
     assert!(!second.has_next);
 
-    let desc = client
-        .list_products(&PageOptions::new().sort("name", SortOrder::Desc))
+    let desc = service
+        .query_products(
+            &ListParams::default()
+                .with_sort_field(ProductSort::Name)
+                .with_sort_order(SortOrder::Desc),
+        )
         .await
         .unwrap();
     assert_eq!(desc.results[0].name, "com.example:gamma");
 
-    // The root mount serves the same API.
-    let root = common::builder().spec_version("1.0.0").build(&server.root).unwrap();
-    assert_eq!(root.list_products(&PageOptions::new()).await.unwrap().results.len(), 3);
+    // The root mount serves the same API. A libtea-client `Service` always calls
+    // `{root}/v{version}/`, so the unversioned mount is read directly.
+    let root = reqwest::get(format!("{}/products", server.root))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let root: Page<Product> = serde_json::from_slice(&root).unwrap();
+    assert_eq!(root.results.len(), 3);
 }
 
 #[tokio::test]
 async fn product_releases() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let alpha = client
-        .search_products(
-            &IdentifierType::Purl,
-            "pkg:maven/com.example/alpha",
-            &PageOptions::new(),
+    let service = server.service();
+    let alpha = service
+        .query_products(
+            &ListParams::default()
+                .with_id_type(IdentifierType::Purl)
+                .with_id_value("pkg:maven/com.example/alpha"),
         )
         .await
         .unwrap()
         .results
         .remove(0);
-    let releases = client
-        .get_product_releases(alpha.uuid, &PageOptions::new().sort("version", SortOrder::Desc))
+    let releases = service
+        .list_product_releases(
+            alpha.uuid,
+            &ListParams::default()
+                .with_sort_field(ReleaseSort::Version)
+                .with_sort_order(SortOrder::Desc),
+        )
         .await
         .unwrap();
     let versions: Vec<_> = releases.results.iter().map(|r| r.version.as_str()).collect();
     assert_eq!(versions, ["2.0", "1.0"]);
 
-    // Followed to the end by libtea's paginating stream.
-    let all: Vec<_> = client
-        .iter_releases_for_product(alpha.uuid)
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(all.len(), 2);
+    // Followed to the end, one release per page, by libtea-client's page follower.
+    let all = all_pages(ListParams::<ReleaseSort>::default().with_page_size(1), {
+        let service = service.clone();
+        move |params| {
+            let service = service.clone();
+            async move { service.list_product_releases(alpha.uuid, &params).await }
+        }
+    })
+    .await;
+    let versions: Vec<_> = all.iter().map(|r| r.version.as_str()).collect();
+    assert_eq!(versions.len(), 2);
+    assert!(versions.contains(&"1.0") && versions.contains(&"2.0"), "{versions:?}");
 
     // The catalog, in the order releases were stored.
-    let page = client
-        .list_product_releases(&PageOptions::new().page_size(3))
+    let page = service
+        .query_product_releases(&ListParams::default().with_page_size(3))
         .await
         .unwrap();
     assert_eq!(page.results[0].product_name.as_deref(), Some("com.example:beta"));
     assert!(page.has_next);
 
-    let err = client
-        .list_product_releases(&PageOptions::new().sort("version", SortOrder::Asc))
+    let err = service
+        .query_product_releases(
+            &ListParams::default()
+                .with_sort_field(ReleaseSort::Version)
+                .with_sort_order(SortOrder::Asc),
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Request { status: Some(400), .. }), "{err:?}");
+    assert!(matches!(api_error(&err), Some((400, _))), "{err:?}");
 }
 
 #[tokio::test]
 async fn components_and_component_releases() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let components = client.list_components(&PageOptions::new().page_size(2)).await.unwrap();
+    let service = server.service();
+    let components = service
+        .query_components(&ListParams::<ComponentSort>::default().with_page_size(2))
+        .await
+        .unwrap();
     let names: Vec<_> = components.results.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["alpha-1.0.jar", "alpha-2.0.jar"]);
-    let releases = client
-        .list_component_releases(&PageOptions::new().page_size(10))
+    let releases = service
+        .query_component_releases(&ListParams::default().with_page_size(10))
         .await
         .unwrap();
     assert_eq!(releases.results.len(), 4);
-    let first = &components.results[0];
-    let of_component = client.get_component_releases(first.uuid).await.unwrap();
+    let first: ComponentId = components.results[0].uuid;
+    let of_component = all_pages(ListParams::<ReleaseSort>::default(), {
+        let service = service.clone();
+        move |params| {
+            let service = service.clone();
+            async move { service.list_component_releases(first, &params).await }
+        }
+    })
+    .await;
     assert_eq!(of_component.len(), 1);
-    let collections = client
-        .get_component_release_collections(of_component[0].uuid)
-        .await
-        .unwrap();
+    let release = of_component[0].uuid;
+    let collections = all_pages(ListParams::<CollectionSort>::default(), {
+        let service = service.clone();
+        move |params| {
+            let service = service.clone();
+            async move { service.list_component_release_collections(release, &params).await }
+        }
+    })
+    .await;
     assert_eq!(collections.len(), 1);
     assert_eq!(collections[0].version, 1);
 }
@@ -154,34 +192,30 @@ async fn components_and_component_releases() {
 #[tokio::test]
 async fn bad_page_tokens_and_parameters() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let err = client
-        .list_products(&PageOptions::new().page_token("bm90IGEgdG9rZW4"))
+    let service = server.service();
+    let err = service
+        .query_products(&ListParams::default().with_page_token("bm90IGEgdG9rZW4"))
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Request {
-                error_type: Some(ErrorType::InvalidPageToken),
-                ..
-            }
-        ),
+    assert_eq!(
+        api_error(&err),
+        Some((400, Some(TeaErrorCode::InvalidPageToken))),
         "{err:?}"
     );
     // A token is bound to its query.
-    let page = client.list_products(&PageOptions::new().page_size(1)).await.unwrap();
-    let err = client
-        .list_components(&PageOptions::new().page_token(page.next_page_token.unwrap()))
+    let page = service
+        .query_products(&ListParams::default().with_page_size(1))
+        .await
+        .unwrap();
+    let err = service
+        .query_components(&ListParams::default().with_page_token(page.next_page_token.unwrap()))
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Request {
-            error_type: Some(ErrorType::InvalidPageToken),
-            ..
-        }
-    ));
+    assert_eq!(
+        api_error(&err),
+        Some((400, Some(TeaErrorCode::InvalidPageToken))),
+        "{err:?}"
+    );
 
     for query in [
         "pageSize=0",
@@ -200,21 +234,61 @@ async fn bad_page_tokens_and_parameters() {
 #[tokio::test]
 async fn artifact_downloads() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let found = client.discover_by_purl("pkg:maven/com.example/beta@1.0").await.unwrap();
-    let artifact = client
-        .get_product_release(found[0].product_release_uuid)
+    let service = server.service();
+    let found = service
+        .discover_identifier(None, Some("pkg:maven/com.example/beta@1.0"))
+        .await
+        .unwrap();
+    let artifact = service
+        .get_product_release(found[0].product_release)
         .await
         .unwrap()
         .latest_collection
         .artifacts
         .remove(0);
-    assert_eq!(client.get_artifact(artifact.uuid).await.unwrap(), artifact);
-    assert_eq!(client.get_artifact_version(artifact.uuid, 1).await.unwrap(), artifact);
-    assert!(matches!(
-        client.get_artifact_version(artifact.uuid, 2).await,
-        Err(Error::NotFound { .. })
-    ));
+    assert_eq!(service.get_latest_artifact(artifact.uuid).await.unwrap(), artifact);
+    assert_eq!(service.get_artifact(artifact.uuid, 1).await.unwrap(), artifact);
+    let err = service.get_artifact(artifact.uuid, 2).await.unwrap_err();
+    assert!(matches!(api_error(&err), Some((404, _))), "{err:?}");
+
+    // The client downloads the hosted format and checks it against the declared checksums.
+    let format = &artifact.formats[0];
+    let checksums = format.checksums.clone().unwrap();
+    let ArtifactFetch::Body(by_format) = service
+        .download_format(&artifact, &format.media_type, None)
+        .await
+        .unwrap()
+    else {
+        panic!("not a body");
+    };
+    assert_eq!(by_format.integrity.outcome, IntegrityOutcome::Verified);
+    let ArtifactFetch::Body(latest) = service
+        .download_latest_artifact(artifact.uuid, None, &checksums, None)
+        .await
+        .unwrap()
+    else {
+        panic!("not a body");
+    };
+    assert_eq!(latest.integrity.outcome, IntegrityOutcome::Verified);
+    assert_eq!(latest.bytes, by_format.bytes);
+    assert_eq!(latest.content_type.as_deref(), Some("application/vnd.cyclonedx+json"));
+    // A conditional download with the advertised ETag is answered 304.
+    let not_modified = service
+        .download_latest_artifact(artifact.uuid, None, &checksums, latest.etag.as_deref())
+        .await
+        .unwrap();
+    assert!(
+        matches!(not_modified, ArtifactFetch::NotModified { .. }),
+        "{not_modified:?}"
+    );
+    // No signature is published for the format.
+    assert_eq!(
+        service
+            .download_signature_for_format(&artifact, &format.media_type, None)
+            .await
+            .unwrap(),
+        SignatureFetch::NotPublished
+    );
 
     let url = format!("{}/artifact/{}/latest/download", server.base(), artifact.uuid);
     let http = reqwest::Client::new();
@@ -231,10 +305,7 @@ async fn artifact_downloads() {
         )
     );
     let etag = resp.headers()["etag"].clone();
-    assert_eq!(
-        etag.to_str().unwrap(),
-        format!("\"{}\"", artifact.formats[0].checksums[0].value)
-    );
+    assert_eq!(etag.to_str().unwrap(), format!("\"{}\"", checksums[0].hex_value()));
     let cached = http.get(&url).header("if-none-match", etag).send().await.unwrap();
     assert_eq!(cached.status(), 304);
 
@@ -261,43 +332,51 @@ async fn artifact_downloads() {
 #[tokio::test]
 async fn cle_is_not_implemented_and_unknown_uuids_are_404() {
     let (_repo, server) = catalog().await;
-    let client = server.client();
-    let product = client
-        .list_products(&PageOptions::new())
+    let service = server.service();
+    let product = service
+        .query_products(&ListParams::default())
         .await
         .unwrap()
         .results
         .remove(0);
-    let err = client.get_product_cle(product.uuid).await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::NotFound {
-                error_type: Some(ErrorType::NotImplemented),
-                ..
-            }
-        ),
-        "{err:?}"
-    );
+    // libtea-client reports the server's 404 NOT_IMPLEMENTED as `CleFetch::NotImplemented`.
+    let cle = service.get_product_cle(product.uuid).await.unwrap();
+    assert!(matches!(cle, CleFetch::NotImplemented { .. }), "{cle:?}");
     let unknown = uuid::Uuid::nil();
-    for err in [
-        client.get_product(unknown).await.unwrap_err(),
-        client.get_product_release(unknown).await.unwrap_err(),
-        client.get_component(unknown).await.unwrap_err(),
-        client.get_artifact(unknown).await.unwrap_err(),
-        client.get_product_cle(unknown).await.unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                err,
-                Error::NotFound {
-                    error_type: Some(ErrorType::ObjectUnknown),
-                    ..
-                }
-            ),
+    let errors: [ClientError; 5] = [
+        service.get_product(ProductId::from_uuid(unknown)).await.unwrap_err(),
+        service
+            .get_product_release(ProductReleaseId::from_uuid(unknown))
+            .await
+            .unwrap_err(),
+        service
+            .get_component(ComponentId::from_uuid(unknown))
+            .await
+            .unwrap_err(),
+        service
+            .get_latest_artifact(ArtifactId::from_uuid(unknown))
+            .await
+            .unwrap_err(),
+        service
+            .get_product_cle(ProductId::from_uuid(unknown))
+            .await
+            .unwrap_err(),
+    ];
+    for err in errors {
+        assert_eq!(
+            api_error(&err),
+            Some((404, Some(TeaErrorCode::ObjectUnknown))),
             "{err:?}"
         );
     }
     // A product UUID is not a product release.
-    assert!(client.get_product_release(product.uuid).await.is_err());
+    let err = service
+        .get_product_release(ProductReleaseId::from_tea_uuid(*product.uuid.as_tea_uuid()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        api_error(&err),
+        Some((404, Some(TeaErrorCode::ObjectUnknown))),
+        "{err:?}"
+    );
 }
