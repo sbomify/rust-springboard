@@ -1178,8 +1178,8 @@ dependencies = [
 
 [[package]]
 name = "libtea-client"
-version = "0.2.0"
-source = "git+https://github.com/vpetersson-bot/libtea-rs?branch=feat%2Fmodel-constructors#c30082de15ea314b9e14eafe85aec8ec44eafaa0"
+version = "26.12.0"
+source = "git+https://github.com/vpetersson-bot/libtea-rs?branch=feat%2Fmodel-constructors#bd6726657edcf8656185cc9424c847d50df06cae"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1197,8 +1197,8 @@ dependencies = [
 
 [[package]]
 name = "libtea-core"
-version = "0.2.1"
-source = "git+https://github.com/vpetersson-bot/libtea-rs?branch=feat%2Fmodel-constructors#c30082de15ea314b9e14eafe85aec8ec44eafaa0"
+version = "26.12.0"
+source = "git+https://github.com/vpetersson-bot/libtea-rs?branch=feat%2Fmodel-constructors#bd6726657edcf8656185cc9424c847d50df06cae"
 dependencies = [
  "base64 0.23.1",
  "blake2",
