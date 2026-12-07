@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
+The repository is [sbomify/rusty-springboard](https://github.com/sbomify/rusty-springboard); the crate and the binary are still named `rust-springboard`.
+
 rust-springboard is a [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) 1.0.0 server for the SBOMs Spring Boot (3.3+) embeds in its jars (`META-INF/sbom/`, named by the manifest's `Sbom-Location`) and serves from `/actuator/sbom`. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea) and builds its responses from the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
 
 ## Commands

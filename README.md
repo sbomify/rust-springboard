@@ -1,9 +1,11 @@
 # rust-springboard
 
-[![CI](https://github.com/sbomify/rust-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rust-springboard/actions/workflows/ci.yaml)
-[![License](https://img.shields.io/github/license/sbomify/rust-springboard.svg)](https://github.com/sbomify/rust-springboard/blob/master/LICENSE)
+[![CI](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/github/license/sbomify/rusty-springboard.svg)](https://github.com/sbomify/rusty-springboard/blob/master/LICENSE)
 
 A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
+
+The repository is `sbomify/rusty-springboard`; the crate and the binary are still called `rust-springboard`.
 
 Since [Spring Boot 3.3](https://spring.io/blog/2024/05/24/sbom-support-in-spring-boot-3-3/), a build with the CycloneDX plugin embeds the application's SBOM in its uber jar and names it in the manifest:
 
@@ -48,8 +50,8 @@ Traffic can't turn into unbounded upstream work:
 ## Quick start
 
 ```bash
-git clone https://github.com/sbomify/rust-springboard.git
-cd rust-springboard
+git clone https://github.com/sbomify/rusty-springboard.git
+cd rusty-springboard
 cargo run --release              # serves http://localhost:8000, writes springboard.db
 
 # Or resolve one release from the command line:

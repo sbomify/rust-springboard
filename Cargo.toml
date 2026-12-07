@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Transparency Exchange API (TEA) server for the SBOMs Spring Boot embeds in its jars and serves from /actuator/sbom"
 license = "Apache-2.0"
-repository = "https://github.com/sbomify/rust-springboard"
+repository = "https://github.com/sbomify/rusty-springboard"
 readme = "README.md"
 # A server, not a library for crates.io; and libtea-core is a git dependency until it is published.
 publish = false
