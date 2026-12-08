@@ -1,6 +1,9 @@
 # CI cache policy
 
 CI uses GitHub's first-party cache action with explicit paths and keys.
+Workflows use only `actions/*`. Toolchains come from the runner's `rustup`, and
+`cargo-deny` is built from crates.io with `cargo install --locked` at the exact
+version in `CARGO_DENY_VERSION`, the version `cargo-deny-action` v2.1.5 shipped.
 
 | Action | Where | SHA | Release | Published |
 | --- | --- | --- | --- | --- |
@@ -11,8 +14,10 @@ than 14 days and is already pinned in libtea-rs. No new cache action supplier
 is introduced. Release: https://github.com/actions/cache/releases/tag/v6.1.0
 
 Each compiling job caches only `~/.cargo/registry/index`,
-`~/.cargo/registry/cache`, `~/.cargo/git/db` and `target`. No Cargo credentials,
-advisory databases or installed tools are cached. Keys include runner OS, job,
+`~/.cargo/registry/cache`, `~/.cargo/git/db` and `target`. No Cargo credentials
+or advisory databases are cached. The one installed tool that is cached is the
+`deny` job's `cargo-deny` binary, keyed on runner OS, architecture and its exact
+version. Keys include runner OS, job,
 architecture, requested toolchain, resolved rustc commit and the hash of
 `**/Cargo.lock`. Restore prefixes omit only the lock hash. This keeps compiler
 and platform artifacts separate while allowing compatible dependencies to be
