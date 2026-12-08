@@ -1,0 +1,185 @@
+//! Find the SBOMs in a Spring Boot archive.
+//!
+//! Spring Boot (3.3+) puts the build's SBOM at `META-INF/sbom/application.cdx.json` and names it in
+//! the manifest:
+//!
+//! ```text
+//! Sbom-Location: META-INF/sbom/application.cdx.json
+//! Sbom-Format: CycloneDX
+//! ```
+//!
+//! An archive's SBOMs are the member `Sbom-Location` names, wherever it is, plus every member under
+//! `META-INF/sbom/` whose content is an SBOM.
+
+use std::collections::BTreeMap;
+
+use crate::sbom_format::{self, Detected};
+use crate::zip::{Archive, ByteSource, Entry, ZipError};
+
+/// Where Spring Boot puts SBOMs.
+pub const SBOM_DIR: &str = "META-INF/sbom/";
+/// The manifest member.
+pub const MANIFEST: &str = "META-INF/MANIFEST.MF";
+/// Largest SBOM or manifest read.
+pub const MAX_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
+/// Most SBOM candidates read from one archive.
+pub const MAX_SBOMS: usize = 32;
+
+/// The main attributes of a JAR manifest. Names compare case-insensitively, as the JAR spec says, and
+/// are stored lowercased.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest(BTreeMap<String, String>);
+
+impl Manifest {
+    /// Parse the main section of a manifest: `Name: value` lines, continued by lines starting with
+    /// one space, up to the first blank line.
+    #[must_use]
+    pub fn parse(content: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(content);
+        let mut attrs = BTreeMap::new();
+        let mut current: Option<(String, String)> = None;
+        for line in text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
+            if let Some(cont) = line.strip_prefix(' ') {
+                if let Some((_, value)) = current.as_mut() {
+                    value.push_str(cont);
+                }
+                continue;
+            }
+            if let Some((name, value)) = current.take() {
+                attrs.entry(name).or_insert(value);
+            }
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                current = Some((name.trim().to_ascii_lowercase(), value.trim_start().to_owned()));
+            }
+        }
+        if let Some((name, value)) = current {
+            attrs.entry(name).or_insert(value);
+        }
+        Self(attrs)
+    }
+
+    /// An attribute's value.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    /// The members `Sbom-Location` names. Spring Boot writes one; a comma-separated list is accepted.
+    #[must_use]
+    pub fn sbom_locations(&self) -> Vec<String> {
+        self.get("Sbom-Location")
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().trim_start_matches('/').to_owned())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// An SBOM read from an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSbom {
+    /// Member path.
+    pub path: String,
+    /// Detected format.
+    pub detected: Detected,
+    /// The content.
+    pub content: Vec<u8>,
+}
+
+/// What an archive holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// The manifest, if there is one.
+    pub manifest: Manifest,
+    /// SBOMs found, by path.
+    pub sboms: Vec<FoundSbom>,
+    /// Members that looked like SBOMs but were not read, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
+impl Scan {
+    /// The Spring Boot version that built the archive (`Spring-Boot-Version`).
+    #[must_use]
+    pub fn spring_boot_version(&self) -> Option<&str> {
+        self.manifest.get("Spring-Boot-Version")
+    }
+}
+
+/// Read the manifest and SBOMs of an archive.
+///
+/// A member that is too large or isn't an SBOM is noted in [`Scan::skipped`]; an archive that can't
+/// be read at all is an error.
+pub async fn scan<S: ByteSource + Sync>(archive: &mut Archive<S>) -> Result<Scan, ZipError<S::Error>> {
+    let entries = archive.entries().await?;
+    let by_name: BTreeMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    let mut scan = Scan::default();
+    if let Some(entry) = by_name.get(MANIFEST) {
+        scan.manifest = Manifest::parse(&archive.read_entry(entry, 1024 * 1024).await?);
+    }
+
+    let mut wanted: Vec<&Entry> = Vec::new();
+    for location in scan.manifest.sbom_locations() {
+        match by_name.get(location.as_str()) {
+            Some(entry) => wanted.push(entry),
+            None => scan
+                .skipped
+                .push((location, "named by Sbom-Location but not in the archive".to_owned())),
+        }
+    }
+    wanted.extend(entries.iter().filter(|e| e.name.starts_with(SBOM_DIR) && !e.is_dir()));
+    wanted.sort_by(|a, b| a.name.cmp(&b.name));
+    wanted.dedup_by(|a, b| a.name == b.name);
+
+    for entry in wanted {
+        if scan.sboms.len() >= MAX_SBOMS {
+            scan.skipped
+                .push((entry.name.clone(), format!("more than {MAX_SBOMS} SBOMs")));
+            continue;
+        }
+        if entry.size > MAX_MEMBER_BYTES {
+            scan.skipped
+                .push((entry.name.clone(), format!("{} bytes is over the limit", entry.size)));
+            continue;
+        }
+        let content = archive.read_entry(entry, MAX_MEMBER_BYTES).await?;
+        match sbom_format::detect(&content) {
+            Some(detected) => scan.sboms.push(FoundSbom {
+                path: entry.name.clone(),
+                detected,
+                content,
+            }),
+            None => scan
+                .skipped
+                .push((entry.name.clone(), "not a CycloneDX or SPDX document".to_owned())),
+        }
+    }
+    Ok(scan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest() {
+        let m = Manifest::parse(
+            b"Manifest-Version: 1.0\r\nMain-Class: org.springframework.boot.loader.launch.JarLauncher\r\n\
+Sbom-Location: META-INF/sbom/appli\r\n cation.cdx.json\r\nSbom-Format: CycloneDX\r\nSpring-Boot-Version: 3.3.0\r\n\
+\r\nName: BOOT-INF/x\r\nSbom-Location: ignored\r\n",
+        );
+        assert_eq!(m.get("sbom-format"), Some("CycloneDX"));
+        assert_eq!(m.sbom_locations(), vec!["META-INF/sbom/application.cdx.json"]);
+        assert_eq!(m.get("Spring-Boot-Version"), Some("3.3.0"));
+        assert_eq!(
+            Manifest::parse(b"Sbom-Location: /a.json, b.json").sbom_locations(),
+            vec!["a.json", "b.json"]
+        );
+        assert_eq!(Manifest::parse(b"").sbom_locations(), Vec::<String>::new());
+    }
+}

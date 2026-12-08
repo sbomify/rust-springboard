@@ -1,0 +1,167 @@
+//! Stored records: what the resolver writes and the TEA builders read.
+
+use libtea_core::ChecksumAlgorithm;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Unix seconds.
+pub type Seconds = i64;
+
+/// Where a component came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// An archive in a Maven repository.
+    Maven,
+    /// A running application's `/actuator/sbom`.
+    Actuator,
+}
+
+/// A product release: one version of one product, and the components found for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseRecord {
+    /// The product's unversioned PURL.
+    pub product_purl: String,
+    /// The product's display name.
+    pub product_name: String,
+    /// Version.
+    pub version: String,
+    /// When this server first stored the release (TEA `createdDate`).
+    pub first_seen: Seconds,
+    /// Its components, in the order they were stored.
+    pub components: Vec<ComponentRecord>,
+}
+
+impl ReleaseRecord {
+    /// TEA `releaseDate`: when the earliest component was published, if known.
+    #[must_use]
+    pub fn release_date(&self) -> Option<Seconds> {
+        self.components.iter().filter_map(|c| c.release_date).min()
+    }
+}
+
+/// A checksum of a component's download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Digest {
+    /// TEA algorithm name (`SHA-256`, ...).
+    pub algorithm: String,
+    /// Lowercase hex.
+    pub value: String,
+}
+
+impl Digest {
+    /// A digest by algorithm.
+    #[must_use]
+    pub fn new(algorithm: &ChecksumAlgorithm, value: impl Into<String>) -> Self {
+        Self {
+            algorithm: algorithm.as_str().to_owned(),
+            value: value.into(),
+        }
+    }
+}
+
+/// A component: one archive, or one actuator target at one version. It has exactly one release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentRecord {
+    /// Stable identity; every UUID of the component, its release, distribution and artifacts derives
+    /// from it.
+    pub key: String,
+    /// Where it came from.
+    pub source: Source,
+    /// Display name: the archive's file name, or `<target> (actuator)`.
+    pub name: String,
+    /// Its PURL.
+    pub purl: String,
+    /// Version.
+    pub version: String,
+    /// Download URL of the archive (Maven only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Archive size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Checksums of the archive the repository publishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digests: Vec<Digest>,
+    /// When it was published (the repository's `Last-Modified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<Seconds>,
+    /// When this server stored it.
+    pub first_seen: Seconds,
+    /// `Spring-Boot-Version` from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spring_boot_version: Option<String>,
+    /// Why the archive couldn't be read, if it couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// SBOMs found in it.
+    #[serde(default)]
+    pub sboms: Vec<SbomRecord>,
+}
+
+/// One SBOM of a component. Its content is stored separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SbomRecord {
+    /// Artifact UUID.
+    pub uuid: Uuid,
+    /// Member path in the archive, or the actuator SBOM id.
+    pub path: String,
+    /// Format and version, `CycloneDX/1.6`.
+    pub format: String,
+    /// Media type.
+    pub media_type: String,
+    /// SHA-256 of the content, lowercase hex.
+    pub sha256: String,
+    /// Content size in bytes.
+    pub size: u64,
+}
+
+impl SbomRecord {
+    /// The artifact's display name: the last path segment.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// What a UUID names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityKind {
+    /// A product.
+    Product,
+    /// A product release.
+    ProductRelease,
+    /// A component.
+    Component,
+    /// A component release.
+    ComponentRelease,
+    /// An artifact.
+    Artifact,
+}
+
+impl EntityKind {
+    /// Stored spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Product => "product",
+            Self::ProductRelease => "product_release",
+            Self::Component => "component",
+            Self::ComponentRelease => "component_release",
+            Self::Artifact => "artifact",
+        }
+    }
+}
+
+/// A row of the entity index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entity {
+    /// Kind.
+    pub kind: EntityKind,
+    /// The product it belongs to.
+    pub product_purl: String,
+    /// The release it belongs to (all but products).
+    pub version: Option<String>,
+    /// The component it belongs to (components, component releases, artifacts).
+    pub component_key: Option<String>,
+}

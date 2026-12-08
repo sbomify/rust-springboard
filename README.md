@@ -1,0 +1,188 @@
+# rust-springboard
+
+[![CI](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/github/license/sbomify/rusty-springboard.svg)](https://github.com/sbomify/rusty-springboard/blob/master/LICENSE)
+
+A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
+
+The repository is `sbomify/rusty-springboard`; the crate and the binary are still called `rust-springboard`.
+
+Since [Spring Boot 3.3](https://spring.io/blog/2024/05/24/sbom-support-in-spring-boot-3-3/), a build with the CycloneDX plugin embeds the application's SBOM in its uber jar and names it in the manifest:
+
+```text
+META-INF/sbom/application.cdx.json
+
+Sbom-Location: META-INF/sbom/application.cdx.json
+Sbom-Format: CycloneDX
+```
+
+The running application serves the same SBOM, and any additional ones, from the `sbom` actuator endpoint (`GET /actuator/sbom` lists the ids, `GET /actuator/sbom/{id}` returns one). rust-springboard makes both discoverable through TEA. Give it a PURL like `pkg:maven/com.example/orders@2.1.0` and it returns the SBOMs.
+
+## How it works
+
+SBOMs come from two sources:
+
+- **Maven repositories** (Maven Central by default, or a Nexus or Artifactory). On a lookup of an unknown release, the server:
+  1. reads the end of the jar with one suffix `Range` request, which gives the file size and usually the whole ZIP central directory
+  2. reads the manifest and every member that `Sbom-Location` names or that sits under `META-INF/sbom/`, with one range request each. A 70 MB jar costs a few KB.
+  3. detects each SBOM's format from its content (CycloneDX JSON or XML, SPDX JSON, tag-value or RDF)
+  4. stores the result. A released jar never changes, so the server never fetches it again.
+- **Actuator endpoints.** Running applications listed in a targets file are polled at `/actuator/sbom`. The release is identified from the `application` SBOM's `metadata.component` (its `purl`, or `version`). A release that an actuator reports is answered without asking the repository.
+
+```mermaid
+graph LR
+    Client -->|TEI / PURL| API["rust-springboard<br/>(axum)"]
+    API <-->|reads| DB[("SQLite (WAL)")]
+    API -->|unknown release| Resolver
+    Resolver -->|range requests| Maven["Maven repository"]
+    Resolver -->|"GET /actuator/sbom (timer)"| Apps["Spring Boot apps"]
+    Resolver -->|results| DB
+```
+
+Traffic can't turn into unbounded upstream work:
+
+- **Stored releases never leave SQLite.**
+- **One resolution per jar.** Concurrent lookups of the same jar share one resolution, and at most `SPRINGBOARD_WORKER_CONCURRENCY` resolutions reach upstream at once.
+- **Lookups are bounded.** A lookup of an unknown release waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The resolution carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` resolutions are in flight, new ones are shed with `503` straight away.
+- **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
+- **Every request has a deadline** (`SPRINGBOARD_REQUEST_TIMEOUT_SECONDS`).
+
+## Quick start
+
+```bash
+git clone https://github.com/sbomify/rusty-springboard.git
+cd rusty-springboard
+cargo run --release              # serves http://localhost:8000, writes springboard.db
+
+# Or resolve one release from the command line:
+cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
+```
+
+### Configuration
+
+All settings are environment variables with the `SPRINGBOARD_` prefix:
+
+| Variable | Default | Description |
+|---|---|---|
+| `SPRINGBOARD_DATABASE_PATH` | `springboard.db` | SQLite database file |
+| `SPRINGBOARD_SERVER_ROOT_URL` | `http://localhost:8000` | Public root URL, used in discovery responses and `Content-Location` |
+| `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
+| `SPRINGBOARD_MAVEN_REPOSITORY_URL` | `https://repo1.maven.org/maven2/` | Repository to read jars from; empty turns Maven lookups off |
+| `SPRINGBOARD_RESOLVE_WAIT_SECONDS` | `20` | How long a lookup of an unknown release waits |
+| `SPRINGBOARD_MAX_PENDING_LOOKUPS` | `500` | Resolutions in flight before new lookups are shed |
+| `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Resolutions talking to upstream at once |
+| `SPRINGBOARD_REQUEST_TIMEOUT_SECONDS` | `30` | Hard per-request deadline |
+| `SPRINGBOARD_UPSTREAM_TIMEOUT_SECONDS` | `30` | Timeout of one upstream HTTP request |
+| `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, from a repository that ignores `Range` |
+| `SPRINGBOARD_MISSING_RETRY_SECONDS` | `3600` | How long a missing jar is remembered |
+| `SPRINGBOARD_ACTUATOR_TARGETS` | unset | Actuator targets file (TOML, below) |
+| `SPRINGBOARD_ACTUATOR_POLL_SECONDS` | `900` | How often actuator targets are polled |
+
+Logging follows `RUST_LOG` (default `info`).
+
+### Actuator targets
+
+Expose the endpoint in each application (`management.endpoints.web.exposure.include=health,sbom`), then list the applications:
+
+```toml
+[[target]]
+name = "orders"                                   # unique; letters, digits, . _ -
+url = "https://orders.internal.example.com/actuator"
+purl = "pkg:maven/com.example/orders"             # optional: the product, without a version
+headers = { Authorization = "Bearer ..." }        # optional, for a secured actuator
+```
+
+Without `purl`, the product is the PURL of the `application` SBOM's `metadata.component`, which the CycloneDX Maven and Gradle plugins write. The version always comes from the SBOM. The file can hold credentials, so keep it readable only by the service.
+
+```bash
+SPRINGBOARD_ACTUATOR_TARGETS=targets.toml cargo run --release            # serve, polling every 15 minutes
+SPRINGBOARD_ACTUATOR_TARGETS=targets.toml cargo run --release -- poll    # poll once and exit
+```
+
+Actuator URLs are never published: an actuator component has no distribution.
+
+## TEA endpoints
+
+rust-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.
+
+| Endpoint | Description |
+|---|---|
+| `GET /discovery?tei=...` or `?purl=...` | Resolve a `purl` TEI or a PURL to its product release |
+| `GET /products` | List or search products (`idType=PURL`, `idValue`) |
+| `GET /product/{uuid}` | Get a product |
+| `GET /product/{uuid}/releases` | List releases for a product |
+| `GET /productReleases` | List or search product releases |
+| `GET /productRelease/{uuid}` | Get a product release with its latest collection |
+| `GET /productRelease/{uuid}/collection/latest`, `/collections`, `/collection/{version}` | Collections |
+| `GET /components` | List or search components (jars) |
+| `GET /component/{uuid}`, `/component/{uuid}/releases` | A component and its release |
+| `GET /componentReleases` | List or search component releases |
+| `GET /componentRelease/{uuid}` | Get a component release with its latest collection |
+| `GET /componentRelease/{uuid}/collection/latest`, `/collections`, `/collection/{version}` | Collections |
+| `GET /artifact/{uuid}/latest`, `/artifact/{uuid}/1` | Get an artifact (SBOM) |
+| `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/1/download` | Download the SBOM |
+| `GET /healthz` | `200` when the database answers |
+
+How rust-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
+
+- **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. `-SNAPSHOT` versions are not supported: repositories publish them under timestamped file names.
+- **Paging.** Lists take `pageSize` (1 to 100, default 25) and return `hasNext` and `nextPageToken`. A token only works with the path, filters and sort that produced it. Otherwise the answer is `400 INVALID_PAGE_TOKEN`.
+- **Sorting.** `sortField` and `sortOrder` follow the spec, and ties are broken by `uuid`. Versions sort as strings. Across the whole catalog, `/productReleases` and `/componentReleases` sort only by `createdDate`; any other `sortField` there is `400 INVALID_REQUEST`.
+- **Dates.** `createdDate` is when rust-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
+- **Artifacts.** Each SBOM has one revision, version `1`. The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/1/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`. A new actuator poll at the same version replaces the content under the same UUID.
+- **Lifecycle (CLE).** Neither source publishes lifecycle data, so the `/cle` endpoints answer `404 NOT_IMPLEMENTED`.
+
+## Example
+
+```bash
+curl "http://localhost:8000/v1.0.0/discovery?purl=pkg:maven/com.example/orders@2.1.0"
+curl "http://localhost:8000/v1.0.0/products?idType=PURL&idValue=pkg:maven/com.example/orders"
+```
+
+Or with [`libtea-client`](https://github.com/sbomify/libtea-rs):
+
+```rust
+use libtea_client::Client;
+use libtea_client::core::{DestinationPolicy, url::Url};
+
+let root = Url::parse("http://localhost:8000")?;
+let client = Client::builder().destination_policy(DestinationPolicy::allow_origin(&root)?).build()?;
+let service = client.service(root.as_str(), "1.0.0")?;
+let found = service.discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0")).await?;
+let release = service.get_product_release(found[0].product_release).await?;
+```
+
+`DestinationPolicy::allow_origin` is only needed for a local `http` server: by default the client talks to public HTTPS hosts only.
+
+## Data model
+
+| Spring Boot concept | TEA entity | Identified by | UUID derived from |
+|---|---|---|---|
+| Application (`groupId:artifactId`) | Product | `pkg:maven/<groupId>/<artifactId>` | the PURL |
+| Version | ProductRelease | `pkg:maven/<groupId>/<artifactId>@<version>` | PURL and version |
+| Jar (or war) in the repository | Component + ComponentRelease, with the jar as its distribution | the jar's PURL, with `classifier` / `type` | `maven:<g>:<a>:<v>:<classifier>:<type>` |
+| A running application at one version | Component + ComponentRelease | `<target> (actuator)` | `actuator:<target>:<version>` |
+| SBOM in the jar, or actuator SBOM id | Artifact | member path or id | the component key and path |
+
+All UUIDs are deterministic (UUID v5 with a fixed namespace), so they're stable across requests, restarts and rebuilt databases.
+
+## Development
+
+```bash
+cargo test                                   # unit and integration tests; no network needed
+cargo clippy --all-targets -- -D warnings    # clippy::pedantic is on in Cargo.toml
+cargo fmt --all
+cargo deny check
+```
+
+The integration tests run the real server against a fake Maven repository (wiremock, with `Range` support) and fake actuators, and drive it with `libtea-client`.
+
+MSRV is Rust 1.89, set by rusqlite.
+
+### libtea dependency
+
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to the `master` commit that merged that PR, and `deny.toml` allows only the sbomify/libtea-rs git source. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+
+## License
+
+Apache-2.0

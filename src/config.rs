@@ -1,0 +1,313 @@
+//! Settings, from `SPRINGBOARD_*` environment variables, and the actuator targets file.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use url::Url;
+
+/// A setting that could not be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// An environment variable has a value of the wrong shape.
+    #[error("{name}: {message}")]
+    Invalid {
+        /// Variable name.
+        name: String,
+        /// What is wrong with it.
+        message: String,
+    },
+    /// The targets file could not be read or parsed.
+    #[error("actuator targets file {path}: {message}")]
+    Targets {
+        /// Path of the file.
+        path: PathBuf,
+        /// What is wrong with it.
+        message: String,
+    },
+}
+
+/// Server settings. Every field has an environment variable, `SPRINGBOARD_` plus its name in
+/// upper case (`SPRINGBOARD_DATABASE_PATH`, ...).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// SQLite database file.
+    pub database_path: PathBuf,
+    /// Public root URL, used in discovery responses and `Content-Location`. No trailing slash.
+    pub server_root_url: String,
+    /// Listen address of `rust-springboard serve`.
+    pub bind: SocketAddr,
+    /// Maven repository to read jars from; `None` (an empty variable) turns Maven lookups off.
+    pub maven_repository_url: Option<Url>,
+    /// How long a lookup of an unknown release waits for it to be resolved before answering `503`.
+    pub resolve_wait: Duration,
+    /// Releases being resolved at once, past which new lookups are shed with `503`.
+    pub max_pending_lookups: usize,
+    /// Upstream resolutions (jars or actuator targets) run at once.
+    pub worker_concurrency: usize,
+    /// Hard deadline of one API request.
+    pub request_timeout: Duration,
+    /// Largest archive downloaded whole, from a repository that ignores `Range`.
+    pub max_archive_bytes: u64,
+    /// How long a release the repository does not have is remembered as missing.
+    pub missing_retry: Duration,
+    /// Timeout of one upstream HTTP request.
+    pub upstream_timeout: Duration,
+    /// Actuator targets file (TOML), if any.
+    pub actuator_targets: Option<PathBuf>,
+    /// How often actuator targets are polled.
+    pub actuator_poll_interval: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            database_path: PathBuf::from("springboard.db"),
+            server_root_url: "http://localhost:8000".to_owned(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
+            maven_repository_url: Some(Url::parse("https://repo1.maven.org/maven2/").expect("valid URL")),
+            resolve_wait: Duration::from_secs(20),
+            max_pending_lookups: 500,
+            worker_concurrency: 16,
+            request_timeout: Duration::from_secs(30),
+            max_archive_bytes: 256 * 1024 * 1024,
+            missing_retry: Duration::from_secs(3600),
+            upstream_timeout: Duration::from_secs(30),
+            actuator_targets: None,
+            actuator_poll_interval: Duration::from_secs(900),
+        }
+    }
+}
+
+/// Environment variable prefix.
+pub const ENV_PREFIX: &str = "SPRINGBOARD_";
+
+impl Settings {
+    /// Settings from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Settings from any variable lookup (the environment, or a map in tests).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut s = Self::default();
+        let get = |key: &str| lookup(&format!("{ENV_PREFIX}{key}")).map(|v| (format!("{ENV_PREFIX}{key}"), v));
+
+        if let Some((_, v)) = get("DATABASE_PATH") {
+            s.database_path = PathBuf::from(v);
+        }
+        if let Some((name, v)) = get("SERVER_ROOT_URL") {
+            // The root advertised in /discovery and .well-known/tea, so it must be a TEA API root.
+            libtea_core::parse_api_base(v.trim_end_matches('/')).map_err(|e| invalid(&name, e))?;
+            v.trim_end_matches('/').clone_into(&mut s.server_root_url);
+        }
+        if let Some((name, v)) = get("BIND") {
+            s.bind = v.parse().map_err(|e| invalid(&name, e))?;
+        }
+        if let Some((name, v)) = get("MAVEN_REPOSITORY_URL") {
+            s.maven_repository_url = if v.trim().is_empty() {
+                None
+            } else {
+                // A trailing slash, so joining a relative path keeps the repository's own path.
+                let v = if v.ends_with('/') { v } else { format!("{v}/") };
+                Some(Url::parse(&v).map_err(|e| invalid(&name, e))?)
+            };
+        }
+        let secs = |key: &str, into: &mut Duration| -> Result<(), ConfigError> {
+            if let Some((name, v)) = get(key) {
+                let n: u64 = v.parse().map_err(|e| invalid(&name, e))?;
+                *into = Duration::from_secs(n);
+            }
+            Ok(())
+        };
+        secs("RESOLVE_WAIT_SECONDS", &mut s.resolve_wait)?;
+        secs("REQUEST_TIMEOUT_SECONDS", &mut s.request_timeout)?;
+        secs("MISSING_RETRY_SECONDS", &mut s.missing_retry)?;
+        secs("UPSTREAM_TIMEOUT_SECONDS", &mut s.upstream_timeout)?;
+        secs("ACTUATOR_POLL_SECONDS", &mut s.actuator_poll_interval)?;
+        let count = |key: &str, into: &mut usize| -> Result<(), ConfigError> {
+            if let Some((name, v)) = get(key) {
+                let n: usize = v.parse().map_err(|e| invalid(&name, e))?;
+                if n == 0 {
+                    return Err(invalid(&name, "must be at least 1"));
+                }
+                *into = n;
+            }
+            Ok(())
+        };
+        count("MAX_PENDING_LOOKUPS", &mut s.max_pending_lookups)?;
+        count("WORKER_CONCURRENCY", &mut s.worker_concurrency)?;
+        if let Some((name, v)) = get("MAX_ARCHIVE_BYTES") {
+            s.max_archive_bytes = v.parse().map_err(|e| invalid(&name, e))?;
+        }
+        if let Some((_, v)) = get("ACTUATOR_TARGETS") {
+            s.actuator_targets = (!v.trim().is_empty()).then(|| PathBuf::from(v));
+        }
+        Ok(s)
+    }
+}
+
+fn invalid(name: &str, message: impl std::fmt::Display) -> ConfigError {
+    ConfigError::Invalid {
+        name: name.to_owned(),
+        message: message.to_string(),
+    }
+}
+
+/// One running Spring Boot application to poll.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActuatorTarget {
+    /// Short unique name of the target; part of its component's identity.
+    pub name: String,
+    /// The actuator base URL, for example `https://orders.internal.example.com/actuator`.
+    pub url: Url,
+    /// The product's PURL, without a version. Defaults to the `purl` of the application SBOM's
+    /// `metadata.component`.
+    #[serde(default)]
+    pub purl: Option<String>,
+    /// Headers sent with every request to this target, for a secured actuator.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetsFile {
+    #[serde(default)]
+    target: Vec<ActuatorTarget>,
+}
+
+/// Read an actuator targets file:
+///
+/// ```toml
+/// [[target]]
+/// name = "orders"
+/// url = "https://orders.internal.example.com/actuator"
+/// purl = "pkg:maven/com.example/orders"           # optional
+/// headers = { Authorization = "Bearer ..." }       # optional
+/// ```
+pub fn load_targets(path: &Path) -> Result<Vec<ActuatorTarget>, ConfigError> {
+    let err = |message: String| ConfigError::Targets {
+        path: path.to_owned(),
+        message,
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| err(e.to_string()))?;
+    parse_targets(&text).map_err(err)
+}
+
+/// Parse the contents of an actuator targets file.
+pub fn parse_targets(text: &str) -> Result<Vec<ActuatorTarget>, String> {
+    let file: TargetsFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut seen = std::collections::BTreeSet::new();
+    for t in &file.target {
+        if t.name.is_empty() || !t.name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err(format!(
+                "target name {:?} may only use letters, digits and . _ -",
+                t.name
+            ));
+        }
+        if !seen.insert(&t.name) {
+            return Err(format!("target name {:?} is used twice", t.name));
+        }
+        if !matches!(t.url.scheme(), "http" | "https") {
+            return Err(format!("target {:?}: url must be http or https", t.name));
+        }
+        if let Some(purl) = &t.purl
+            && (!purl.starts_with("pkg:") || crate::purl::unversioned(purl) != purl)
+        {
+            return Err(format!("target {:?}: purl must be a PURL without a version", t.name));
+        }
+    }
+    Ok(file.target)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn from(vars: &[(&str, &str)]) -> Result<Settings, ConfigError> {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        Settings::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults() {
+        let s = from(&[]).unwrap();
+        assert_eq!(s.server_root_url, "http://localhost:8000");
+        assert_eq!(
+            s.maven_repository_url.unwrap().as_str(),
+            "https://repo1.maven.org/maven2/"
+        );
+        assert_eq!(s.worker_concurrency, 16);
+    }
+
+    #[test]
+    fn overrides() {
+        let s = from(&[
+            ("SPRINGBOARD_SERVER_ROOT_URL", "https://tea.example.com/"),
+            (
+                "SPRINGBOARD_MAVEN_REPOSITORY_URL",
+                "https://nexus.example.com/repository/releases",
+            ),
+            ("SPRINGBOARD_RESOLVE_WAIT_SECONDS", "3"),
+            ("SPRINGBOARD_BIND", "0.0.0.0:9000"),
+        ])
+        .unwrap();
+        assert_eq!(s.server_root_url, "https://tea.example.com");
+        assert_eq!(
+            s.maven_repository_url.unwrap().as_str(),
+            "https://nexus.example.com/repository/releases/"
+        );
+        assert_eq!(s.resolve_wait, Duration::from_secs(3));
+        assert_eq!(s.bind.port(), 9000);
+        assert!(
+            from(&[("SPRINGBOARD_MAVEN_REPOSITORY_URL", "")])
+                .unwrap()
+                .maven_repository_url
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        assert!(from(&[("SPRINGBOARD_WORKER_CONCURRENCY", "0")]).is_err());
+        assert!(from(&[("SPRINGBOARD_RESOLVE_WAIT_SECONDS", "soon")]).is_err());
+        assert!(from(&[("SPRINGBOARD_SERVER_ROOT_URL", "not a url")]).is_err());
+    }
+
+    #[test]
+    fn targets() {
+        let targets = parse_targets(
+            r#"
+            [[target]]
+            name = "orders"
+            url = "https://orders.example.com/actuator"
+            purl = "pkg:maven/com.example/orders"
+            headers = { Authorization = "Bearer x" }
+
+            [[target]]
+            name = "billing"
+            url = "http://billing.example.com/manage"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].headers["Authorization"], "Bearer x");
+        assert_eq!(targets[1].purl, None);
+
+        for bad in [
+            "[[target]]\nname = \"a\"\nurl = \"ftp://x\"",
+            "[[target]]\nname = \"a b\"\nurl = \"http://x\"",
+            "[[target]]\nname = \"a\"\nurl = \"http://x\"\npurl = \"pkg:maven/g/a@1\"",
+            "[[target]]\nname = \"a\"\nurl = \"http://x\"\n[[target]]\nname = \"a\"\nurl = \"http://y\"",
+            "[[target]]\nname = \"a\"\nurl = \"http://x\"\nbogus = 1",
+        ] {
+            assert!(parse_targets(bad).is_err(), "{bad}");
+        }
+    }
+}
