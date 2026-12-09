@@ -1,23 +1,26 @@
-//! SQLite storage. All SQL lives here.
+//! SQLite storage of records and metadata. All SQL lives here. SBOM content is not in SQLite: it
+//! lives on disk in a [`BlobStore`], and `sboms` keeps only each artifact's digest.
 //!
 //! | Table | Contents |
 //! |---|---|
 //! | `products` | One row per product PURL, with its display name and UUID |
 //! | `releases` | One row per product release; `pos` is the catalog's `createdDate` order |
 //! | `components` | One row per component, its record as JSON; `pos` orders the component release catalog |
-//! | `sboms` | SBOM content, zlib-compressed, by artifact UUID |
+//! | `sboms` | Each artifact's media type and the SHA-256 of its content in the [`BlobStore`] |
 //! | `entities` | Every TEA UUID served, and what it names |
 //! | `missing` | Archives the repository doesn't have, and when that was last checked |
 //!
 //! Every list is read in index order with keyset cursors, never `OFFSET`.
 
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use crate::blobs::{self, BlobError, BlobStore, PreparedBlob};
 use crate::models::{ComponentRecord, Entity, EntityKind, ReleaseRecord, Seconds};
 use crate::uuids;
 
@@ -27,6 +30,9 @@ pub enum StoreError {
     /// SQLite failed.
     #[error("database: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The SBOM blob store failed.
+    #[error("SBOM store: {0}")]
+    Blob(#[from] BlobError),
     /// A stored record could not be decoded.
     #[error("stored record: {0}")]
     Decode(String),
@@ -66,7 +72,7 @@ CREATE TABLE IF NOT EXISTS sboms (
     uuid TEXT PRIMARY KEY,
     component_key TEXT NOT NULL,
     media_type TEXT NOT NULL,
-    content BLOB NOT NULL
+    blob TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);
 CREATE TABLE IF NOT EXISTS entities (
@@ -83,11 +89,15 @@ CREATE TABLE IF NOT EXISTS missing (
 );
 ";
 
-/// The database. Cheap to clone; one connection, serialised by a mutex. Use [`Store::call`] from async
-/// code.
+/// Created after any migration, because a database from before the blob store has no `blob` column.
+const BLOB_INDEX: &str = "CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);";
+
+/// The database and the SBOM blob store. Cheap to clone; one connection, serialised by a mutex. Use
+/// [`Store::call`] from async code.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    blobs: BlobStore,
 }
 
 /// Unix seconds now.
@@ -100,12 +110,7 @@ fn decode_record(json: &str) -> Result<ComponentRecord> {
     serde_json::from_str(json).map_err(|e| StoreError::Decode(e.to_string()))
 }
 
-fn compress(content: &[u8]) -> Vec<u8> {
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(content).expect("writing to a Vec cannot fail");
-    enc.finish().expect("writing to a Vec cannot fail")
-}
-
+/// Inflate an SBOM stored inline by a version before the blob store (zlib).
 fn decompress(content: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(content)
@@ -122,24 +127,28 @@ fn sql_limit(limit: usize) -> i64 {
 pub type NameCursor = (String, String);
 
 impl Store {
-    /// Open (or create) the database at `path`.
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+    /// Open (or create) the database at `path`, with SBOM content under `sbom_dir`. A database
+    /// that still holds SBOM content inline is migrated to `sbom_dir` first.
+    pub fn open(path: &Path, sbom_dir: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?, BlobStore::open(sbom_dir)?)
     }
 
-    /// A private in-memory database, for tests.
-    pub fn in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+    /// A private in-memory database, for tests; SBOM content still goes to `sbom_dir`.
+    pub fn in_memory(sbom_dir: &Path) -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, BlobStore::open(sbom_dir)?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection, blobs: BlobStore) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate_inline_sboms(&mut conn, &blobs)?;
+        conn.execute_batch(BLOB_INDEX)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            blobs,
         })
     }
 
@@ -163,7 +172,12 @@ impl Store {
     }
 
     /// Store one component of a release, with the content of its SBOMs (by artifact UUID), in one
-    /// transaction. A component stored again under the same key replaces the old one.
+    /// transaction. A component stored again under the same key replaces the old one, and SBOM
+    /// files no artifact points at any more are deleted.
+    ///
+    /// SBOMs are compressed and hashed before the database lock is taken. Their files are written
+    /// under the lock, before the commit, so a concurrent replacement can never delete a file a new
+    /// row is about to point at.
     pub fn save_component(
         &self,
         product_purl: &str,
@@ -175,10 +189,11 @@ impl Store {
         let version = &component.version;
         let product_uuid = uuids::product(product_purl);
         let release_uuid = uuids::product_release(product_purl, version);
-        let compressed: Vec<(String, Vec<u8>)> = contents
+        let prepared: Vec<(String, PreparedBlob)> = contents
             .iter()
-            .map(|(uuid, content)| (uuid.to_string(), compress(content)))
+            .map(|(uuid, content)| (uuid.to_string(), blobs::prepare(content)))
             .collect();
+        let blob_store = &self.blobs;
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute(
@@ -206,6 +221,10 @@ impl Store {
                     record
                 ],
             )?;
+            let old_blobs: Vec<String> = tx
+                .prepare("SELECT blob FROM sboms WHERE component_key = ?1")?
+                .query_map(params![component.key], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
             tx.execute("DELETE FROM sboms WHERE component_key = ?1", params![component.key])?;
             tx.execute(
                 "DELETE FROM entities WHERE component_key = ?1 AND kind = 'artifact'",
@@ -243,13 +262,14 @@ impl Store {
                     ])?;
                 }
                 let mut sbom =
-                    tx.prepare("INSERT INTO sboms (uuid, component_key, media_type, content) VALUES (?1, ?2, ?3, ?4)")?;
+                    tx.prepare("INSERT INTO sboms (uuid, component_key, media_type, blob) VALUES (?1, ?2, ?3, ?4)")?;
                 for s in &component.sboms {
                     let uuid = s.uuid.to_string();
-                    let Some((_, content)) = compressed.iter().find(|(u, _)| *u == uuid) else {
+                    let Some((_, blob)) = prepared.iter().find(|(u, _)| *u == uuid) else {
                         return Err(StoreError::Decode(format!("no content for SBOM {}", s.path)));
                     };
-                    sbom.execute(params![uuid, component.key, s.media_type, content])?;
+                    blob_store.write(blob)?;
+                    sbom.execute(params![uuid, component.key, s.media_type, blob.sha256])?;
                     entity.execute(params![
                         uuid,
                         EntityKind::Artifact.as_str(),
@@ -261,6 +281,7 @@ impl Store {
             }
             tx.execute("DELETE FROM missing WHERE key = ?1", params![component.key])?;
             tx.commit()?;
+            remove_unreferenced(c, blob_store, old_blobs);
             Ok(())
         })
     }
@@ -483,19 +504,99 @@ impl Store {
         self.components_query(sql, params![after, sql_limit(limit)])
     }
 
-    /// An SBOM's content and media type.
+    /// An SBOM's content and media type. The file is read after the database lock is released.
     pub fn sbom_content(&self, uuid: &Uuid) -> Result<Option<(Vec<u8>, String)>> {
-        let row: Option<(Vec<u8>, String)> = self.with(|c| {
+        let row: Option<(String, String)> = self.with(|c| {
             Ok(c.query_row(
-                "SELECT content, media_type FROM sboms WHERE uuid = ?1",
+                "SELECT blob, media_type FROM sboms WHERE uuid = ?1",
                 params![uuid.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
         })?;
-        row.map(|(content, media_type)| Ok((decompress(&content)?, media_type)))
-            .transpose()
+        let Some((sha256, media_type)) = row else {
+            return Ok(None);
+        };
+        let content = self.blobs.read(&sha256)?.ok_or_else(|| {
+            StoreError::Decode(format!(
+                "SBOM {uuid}: blob {sha256} is missing from {}",
+                self.blobs.root().display()
+            ))
+        })?;
+        Ok(Some((content, media_type)))
     }
+}
+
+/// Delete the files of `candidates` that no `sboms` row points at any more. Called under the
+/// database lock, after the commit. A failure only leaves an orphaned file behind, so it is logged,
+/// not returned.
+fn remove_unreferenced(c: &Connection, blobs: &BlobStore, candidates: Vec<String>) {
+    let unique: HashSet<String> = candidates.into_iter().collect();
+    for sha256 in unique {
+        let referenced = c
+            .query_row("SELECT 1 FROM sboms WHERE blob = ?1 LIMIT 1", params![sha256], |_| {
+                Ok(())
+            })
+            .optional();
+        match referenced {
+            Ok(Some(())) => {}
+            Ok(None) => {
+                if let Err(e) = blobs.remove(&sha256) {
+                    tracing::warn!(blob = %sha256, error = %e, "could not delete an unreferenced SBOM file");
+                }
+            }
+            Err(e) => tracing::warn!(blob = %sha256, error = %e, "could not check whether an SBOM file is in use"),
+        }
+    }
+}
+
+/// Move SBOM content stored inline by earlier versions (a zlib `content` column) into `blobs`, in
+/// one transaction, then reclaim the space. Does nothing on a database without that column.
+fn migrate_inline_sboms(conn: &mut Connection, blobs: &BlobStore) -> Result<()> {
+    let inline = conn
+        .prepare("SELECT 1 FROM pragma_table_info('sboms') WHERE name = 'content'")?
+        .exists([])?;
+    if !inline {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE sboms_migrated (
+            uuid TEXT PRIMARY KEY,
+            component_key TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            blob TEXT NOT NULL
+        );",
+    )?;
+    let mut moved = 0_u64;
+    {
+        let mut read = tx.prepare("SELECT uuid, component_key, media_type, content FROM sboms")?;
+        let mut insert =
+            tx.prepare("INSERT INTO sboms_migrated (uuid, component_key, media_type, blob) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut rows = read.query([])?;
+        while let Some(r) = rows.next()? {
+            let compressed: Vec<u8> = r.get(3)?;
+            let blob = blobs::prepare(&decompress(&compressed)?);
+            blobs.write(&blob)?;
+            insert.execute(params![
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                blob.sha256
+            ])?;
+            moved += 1;
+        }
+    }
+    tx.execute_batch(
+        "DROP TABLE sboms;
+         ALTER TABLE sboms_migrated RENAME TO sboms;
+         CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);",
+    )?;
+    tx.commit()?;
+    // Give the space the inline content used back to the file system.
+    conn.execute_batch("VACUUM")?;
+    tracing::info!(sboms = moved, dir = %blobs.root().display(), "moved SBOM content out of the database");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -545,7 +646,8 @@ mod tests {
 
     #[test]
     fn save_and_read_back() {
-        let store = Store::in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
         let (c, contents) = component("k1", "app-1.0.jar", "1.0", 2);
         store.save_component("pkg:maven/g/app", "g:app", &c, &contents).unwrap();
 
@@ -571,6 +673,9 @@ mod tests {
             .unwrap();
         assert!(store.sbom_content(&c.sboms[1].uuid).unwrap().is_none());
         assert!(store.entity(&c.sboms[1].uuid).unwrap().is_none());
+        // Its file is deleted; the one still referenced stays.
+        assert!(!store.blobs.contains(&blobs::digest(&contents[1].1)).unwrap());
+        assert!(store.blobs.contains(&blobs::digest(&contents2[0].1)).unwrap());
         assert_eq!(
             store
                 .release("pkg:maven/g/app", "1.0")
@@ -583,8 +688,85 @@ mod tests {
     }
 
     #[test]
+    fn identical_sboms_share_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
+        // Two components embedding the same document.
+        let (a, contents_a) = component("ka", "a-1.0.jar", "1.0", 1);
+        let (b, contents_b) = component("kb", "b-1.0.jar", "1.0", 1);
+        assert_eq!(contents_a[0].1, contents_b[0].1);
+        store.save_component("pkg:maven/g/a", "g:a", &a, &contents_a).unwrap();
+        store.save_component("pkg:maven/g/b", "g:b", &b, &contents_b).unwrap();
+        let sha = blobs::digest(&contents_a[0].1);
+
+        // Replacing one with no SBOMs keeps the file, which the other still uses.
+        let (a_empty, a_none) = component("ka", "a-1.0.jar", "1.0", 0);
+        store.save_component("pkg:maven/g/a", "g:a", &a_empty, &a_none).unwrap();
+        assert!(store.blobs.contains(&sha).unwrap());
+        assert_eq!(
+            store.sbom_content(&b.sboms[0].uuid).unwrap().unwrap().0,
+            contents_b[0].1
+        );
+
+        // Once nothing points at it, it goes.
+        let (b2, contents_b2) = component("kb", "b-1.0.jar", "1.0", 0);
+        store.save_component("pkg:maven/g/b", "g:b", &b2, &contents_b2).unwrap();
+        assert!(!store.blobs.contains(&sha).unwrap());
+    }
+
+    #[test]
+    fn migrates_inline_content_to_disk() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let content = br#"{"bomFormat":"CycloneDX","old":true}"#;
+        {
+            // The sboms table as earlier versions created it.
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sboms (uuid TEXT PRIMARY KEY, component_key TEXT NOT NULL,
+                 media_type TEXT NOT NULL, content BLOB NOT NULL);
+                 CREATE INDEX sboms_by_component ON sboms (component_key);",
+            )
+            .unwrap();
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(content).unwrap();
+            c.execute(
+                "INSERT INTO sboms VALUES (?1, 'k', 'application/vnd.cyclonedx+json', ?2)",
+                params![Uuid::nil().to_string(), z.finish().unwrap()],
+            )
+            .unwrap();
+        }
+        let sbom_dir = dir.path().join("sboms");
+        let store = Store::open(&db, &sbom_dir).unwrap();
+        let (read, media_type) = store.sbom_content(&Uuid::nil()).unwrap().unwrap();
+        assert_eq!(read, content);
+        assert_eq!(media_type, "application/vnd.cyclonedx+json");
+        assert!(store.blobs.contains(&blobs::digest(content)).unwrap());
+        let inline: bool = store
+            .with(|c| {
+                Ok(
+                    c.prepare("SELECT 1 FROM pragma_table_info('sboms') WHERE name = 'content'")?
+                        .exists([])?,
+                )
+            })
+            .unwrap();
+        assert!(!inline);
+        drop(store);
+        // Opening again is a no-op.
+        assert!(
+            Store::open(&db, &sbom_dir)
+                .unwrap()
+                .sbom_content(&Uuid::nil())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn pages_and_missing() {
-        let store = Store::in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
         for (i, name) in ["b", "a", "c"].iter().enumerate() {
             let (c, contents) = component(&format!("k{i}"), &format!("{name}.jar"), "1.0", 0);
             store
