@@ -33,8 +33,10 @@ pub enum ConfigError {
 /// upper case (`SPRINGBOARD_DATABASE_PATH`, ...).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// SQLite database file.
+    /// SQLite database file: records and metadata only.
     pub database_path: PathBuf,
+    /// Directory of SBOM content, one gzip file per distinct SBOM, named by its SHA-256.
+    pub sbom_dir: PathBuf,
     /// Public root URL, used in discovery responses and `Content-Location`. No trailing slash.
     pub server_root_url: String,
     /// Listen address of `rust-springboard serve`.
@@ -65,6 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             database_path: PathBuf::from("springboard.db"),
+            sbom_dir: PathBuf::from("sboms"),
             server_root_url: "http://localhost:8000".to_owned(),
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
             maven_repository_url: Some(Url::parse("https://repo1.maven.org/maven2/").expect("valid URL")),
@@ -97,6 +100,9 @@ impl Settings {
 
         if let Some((_, v)) = get("DATABASE_PATH") {
             s.database_path = PathBuf::from(v);
+        }
+        if let Some((_, v)) = get("SBOM_DIR") {
+            s.sbom_dir = PathBuf::from(v);
         }
         if let Some((name, v)) = get("SERVER_ROOT_URL") {
             // The root advertised in /discovery and .well-known/tea, so it must be a TEA API root.

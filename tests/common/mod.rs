@@ -140,6 +140,8 @@ pub struct TestServer {
     pub root: String,
     /// The resolver behind it.
     pub resolver: Resolver,
+    /// The SBOM directory; deleted when the server is dropped.
+    pub sbom_dir: tempfile::TempDir,
 }
 
 impl TestServer {
@@ -216,11 +218,16 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         .maven_repository_url
         .clone()
         .map(|url| MavenRepository::new(url, client.clone(), settings.max_archive_bytes));
-    let resolver = Resolver::new(Store::in_memory().unwrap(), repo, client, &settings);
+    let sbom_dir = tempfile::tempdir().unwrap();
+    let resolver = Resolver::new(Store::in_memory(sbom_dir.path()).unwrap(), repo, client, &settings);
     let state = AppState {
         resolver: resolver.clone(),
         settings: Arc::new(settings),
     };
     tokio::spawn(app::serve(listener, app::router(state)));
-    TestServer { root, resolver }
+    TestServer {
+        root,
+        resolver,
+        sbom_dir,
+    }
 }

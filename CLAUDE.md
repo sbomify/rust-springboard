@@ -25,13 +25,14 @@ MSRV is 1.89 (rusqlite 0.41+ needs it); CI tests it. Keep `rust-version` in `Car
 
 ## Architecture
 
-The rule, as in pypi-tea: **a lookup of a stored release never leaves SQLite**, and upstream work is bounded.
+The rule, as in pypi-tea: **a lookup of a stored release never goes upstream**, and upstream work is bounded. Records and metadata are in SQLite; SBOM content is on disk in `blobs.rs`, never in SQLite.
 
 ```
 main.rs        CLI: serve / lookup / poll
 app.rs         axum router, every TEA endpoint, paging and sorting, errors   (py: app.py, routes/tea.py)
 config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py: config.py)
 store.rs       All SQL. One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
+blobs.rs       SBOM content: one gzip file per distinct SBOM under SPRINGBOARD_SBOM_DIR, named by SHA-256, verified on read
 resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
 ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
 tea.rs         Pure builders from records to libtea-core models                (py: tea.py)
@@ -49,6 +50,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 ## Key rules
 
 - Handlers never do upstream I/O directly; only the resolver does.
+- Never put SBOM content in SQLite. `Store::save_component` writes it to the `BlobStore` (under the database lock, before the commit) and `sboms` stores only the digest; never change the file layout or naming without a migration.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.
 - Page tokens carry the query state (path, id filter, sort) and are rejected with `INVALID_PAGE_TOKEN` for any other query.
 - A UUID derives from a component key (`maven:<g>:<a>:<v>:<classifier>:<type>` or `actuator:<target>:<version>`) or a product PURL; never change the derivation, it would change every public UUID.

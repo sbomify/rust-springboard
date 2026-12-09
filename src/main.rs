@@ -43,7 +43,7 @@ fn build(settings: &Settings) -> Result<Resolver, String> {
         .timeout(settings.upstream_timeout)
         .build()
         .map_err(|e| e.to_string())?;
-    let store = Store::open(&settings.database_path).map_err(|e| e.to_string())?;
+    let store = Store::open(&settings.database_path, &settings.sbom_dir).map_err(|e| e.to_string())?;
     let maven = settings
         .maven_repository_url
         .clone()
@@ -154,6 +154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
             database_path: dir.path().join("db"),
+            sbom_dir: dir.path().join("sboms"),
             ..Settings::default()
         };
         let resolver = build(&settings).unwrap();
