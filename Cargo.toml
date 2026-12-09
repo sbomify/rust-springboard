@@ -19,10 +19,10 @@ flate2 = "1.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
-# libtea-core is not on crates.io with the model constructors yet: pinned to the sbomify/libtea-rs
-# master commit that merged them (sbomify/libtea-rs#118). Switch to the crates.io release once it is
+# libtea-core is not on crates.io with the model constructors yet: pinned to a sbomify/libtea-rs
+# master commit (after sbomify/libtea-rs#125-#132). Switch to the crates.io release once it is
 # published.
-libtea-core = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "8a0696dfcb524f8dd3e34be7af47c827f1c3743e" }
+libtea-core = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "3a89ba2147624a970ec4da16bb0eba23999440c4" }
 percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "gzip"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -39,7 +39,7 @@ url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.10", features = ["serde", "v5"] }
 
 [dev-dependencies]
-libtea-client = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "8a0696dfcb524f8dd3e34be7af47c827f1c3743e" }
+libtea-client = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "3a89ba2147624a970ec4da16bb0eba23999440c4" }
 tempfile = "3.13"
 wiremock = "0.6"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
