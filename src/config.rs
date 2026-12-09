@@ -33,7 +33,7 @@ pub enum ConfigError {
 /// upper case (`SPRINGBOARD_DATABASE_PATH`, ...).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// SQLite database file: records and metadata only.
+    /// DuckDB database file: records and metadata only.
     pub database_path: PathBuf,
     /// Directory of SBOM content, one gzip file per distinct SBOM, named by its SHA-256.
     pub sbom_dir: PathBuf,
@@ -66,7 +66,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            database_path: PathBuf::from("springboard.db"),
+            database_path: PathBuf::from("springboard.duckdb"),
             sbom_dir: PathBuf::from("sboms"),
             server_root_url: "http://localhost:8000".to_owned(),
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),

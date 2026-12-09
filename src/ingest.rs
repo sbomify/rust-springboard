@@ -1,11 +1,10 @@
 //! Resolve one archive or actuator target into records ready to store. Upstream I/O only; the
 //! [`resolver`](crate::resolver) stores the result.
 
-use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::actuator;
+use crate::blobs::{BlobStore, StagedBlob};
 use crate::config::ActuatorTarget;
 use crate::jar;
 use crate::maven::{FetchError, Lookup, MavenRepository};
@@ -16,7 +15,7 @@ use crate::uuids;
 use crate::zip::ZipError;
 
 /// A component resolved, with what to store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Resolved {
     /// The product's unversioned PURL.
     pub product_purl: String,
@@ -24,8 +23,8 @@ pub struct Resolved {
     pub product_name: String,
     /// The component.
     pub component: ComponentRecord,
-    /// SBOM content by artifact UUID.
-    pub contents: Vec<(Uuid, Vec<u8>)>,
+    /// SBOM content by artifact UUID, staged on disk.
+    pub contents: Vec<(Uuid, StagedBlob)>,
 }
 
 /// Why a resolution failed.
@@ -39,14 +38,14 @@ pub enum IngestError {
     Unusable(String),
 }
 
-fn sbom_record(key: &str, path: &str, format: &str, media_type: &str, content: &[u8]) -> SbomRecord {
+fn sbom_record(key: &str, path: &str, format: &str, media_type: &str, staged: &StagedBlob) -> SbomRecord {
     SbomRecord {
         uuid: uuids::artifact(key, path),
         path: path.to_owned(),
         format: format.to_owned(),
         media_type: media_type.to_owned(),
-        sha256: hex::encode(Sha256::digest(content)),
-        size: content.len() as u64,
+        sha256: staged.sha256.clone(),
+        size: staged.size,
     }
 }
 
@@ -55,7 +54,13 @@ fn sbom_record(key: &str, path: &str, format: &str, media_type: &str, content: &
 /// An archive that exists but can't be read (corrupt, or too large without `Range` support) is
 /// resolved with [`ComponentRecord::error`] set and no SBOMs: the file won't change, so there is no
 /// point reading it again.
-pub async fn maven(repo: &MavenRepository, coords: &MavenCoordinates) -> Result<Option<Resolved>, IngestError> {
+///
+/// SBOM content is streamed into `blobs` (staged, not yet stored).
+pub async fn maven(
+    repo: &MavenRepository,
+    coords: &MavenCoordinates,
+    blobs: &BlobStore,
+) -> Result<Option<Resolved>, IngestError> {
     let key = coords.component_key();
     let (Some(version), Some(file_name)) = (coords.version.clone(), coords.file_name()) else {
         return Ok(None);
@@ -76,33 +81,31 @@ pub async fn maven(repo: &MavenRepository, coords: &MavenCoordinates) -> Result<
         sboms: Vec::new(),
     };
     let mut contents = Vec::new();
-    match repo.open(coords).await? {
+    match repo.open(coords, blobs).await? {
         Lookup::NotFound => return Ok(None),
         Lookup::TooLarge(reason) => component.error = Some(reason),
         Lookup::Found(mut remote) => {
             component.url = Some(remote.url.clone());
             component.size = Some(remote.size);
             component.release_date = remote.last_modified;
-            match jar::scan(&mut remote.archive).await {
+            match jar::scan(&mut remote.archive, blobs).await {
                 Ok(scan) => {
                     component.spring_boot_version = scan.spring_boot_version().map(str::to_owned);
                     for (path, reason) in &scan.skipped {
                         tracing::info!(archive = %component.purl, %path, %reason, "skipped SBOM candidate");
                     }
                     for found in scan.sboms {
-                        let record = sbom_record(
-                            &key,
-                            &found.path,
-                            &found.detected.format,
-                            found.detected.media_type,
-                            &found.content,
-                        );
-                        contents.push((record.uuid, found.content));
+                        let detected = &found.inspection.detected;
+                        let record =
+                            sbom_record(&key, &found.path, &detected.format, detected.media_type, &found.staged);
+                        contents.push((record.uuid, found.staged));
                         component.sboms.push(record);
                     }
                 }
                 Err(ZipError::Corrupt(reason)) => component.error = Some(reason),
                 Err(ZipError::Source(e)) => return Err(e.into()),
+                // The disk, not the archive, failed: try again later.
+                Err(ZipError::Store(e)) => return Err(FetchError(format!("storing SBOMs: {e}")).into()),
             }
             component.digests = repo.checksums(&remote.url).await?;
         }
@@ -115,27 +118,26 @@ pub async fn maven(repo: &MavenRepository, coords: &MavenCoordinates) -> Result<
     }))
 }
 
-/// `metadata.component` of a CycloneDX JSON SBOM: `(name, version, purl)`.
-fn cyclonedx_subject(content: &[u8]) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let doc: Value = serde_json::from_slice(content).ok()?;
-    let component = doc.get("metadata")?.get("component")?;
-    let field = |k: &str| component.get(k).and_then(Value::as_str).map(str::to_owned);
-    Some((field("name"), field("version"), field("purl")))
-}
-
 /// Read every SBOM a running application serves.
 ///
 /// The release is identified from the `application` SBOM (or the first, if there is none of that
 /// name): the product is the target's configured `purl`, or the PURL of the SBOM's
 /// `metadata.component`; the version is that PURL's version, or `metadata.component.version`.
-pub async fn actuator(client: &reqwest::Client, target: &ActuatorTarget) -> Result<Resolved, IngestError> {
-    let sboms = actuator::fetch(client, target).await?;
+///
+/// SBOM content is streamed into `blobs` (staged, not yet stored).
+pub async fn actuator(
+    client: &reqwest::Client,
+    target: &ActuatorTarget,
+    blobs: &BlobStore,
+) -> Result<Resolved, IngestError> {
+    let sboms = actuator::fetch(client, target, blobs).await?;
     let primary = sboms
         .iter()
         .find(|s| s.id == "application")
         .or_else(|| sboms.first())
         .ok_or_else(|| IngestError::Unusable(format!("target {} serves no SBOM", target.name)))?;
-    let (name, version, subject_purl) = cyclonedx_subject(&primary.content).unwrap_or_default();
+    let subject = primary.inspection.subject.clone();
+    let (name, version, subject_purl) = (subject.name, subject.version, subject.purl);
     let unusable = |what: &str| {
         IngestError::Unusable(format!(
             "target {}: the {} SBOM has no {what}; set `purl` for the target",
@@ -162,14 +164,9 @@ pub async fn actuator(client: &reqwest::Client, target: &ActuatorTarget) -> Resu
     let mut contents = Vec::new();
     let mut records = Vec::new();
     for sbom in sboms {
-        let record = sbom_record(
-            &key,
-            &sbom.id,
-            &sbom.detected.format,
-            sbom.detected.media_type,
-            &sbom.content,
-        );
-        contents.push((record.uuid, sbom.content));
+        let detected = &sbom.inspection.detected;
+        let record = sbom_record(&key, &sbom.id, &detected.format, detected.media_type, &sbom.staged);
+        contents.push((record.uuid, sbom.staged));
         records.push(record);
     }
     let component = ComponentRecord {
@@ -193,23 +190,4 @@ pub async fn actuator(client: &reqwest::Client, target: &ActuatorTarget) -> Resu
         component,
         contents,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subject() {
-        let sbom = br#"{"bomFormat":"CycloneDX","metadata":{"component":{"name":"demo","version":"1.0","purl":"pkg:maven/com.example/demo@1.0?type=jar"}}}"#;
-        assert_eq!(
-            cyclonedx_subject(sbom),
-            Some((
-                Some("demo".into()),
-                Some("1.0".into()),
-                Some("pkg:maven/com.example/demo@1.0?type=jar".into())
-            ))
-        );
-        assert_eq!(cyclonedx_subject(br#"{"bomFormat":"CycloneDX"}"#), None);
-    }
 }

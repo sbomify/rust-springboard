@@ -2,4 +2,6 @@
 *.db
 *.db-wal
 *.db-shm
+*.duckdb
+*.duckdb.wal
 /sboms/

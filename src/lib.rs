@@ -18,8 +18,8 @@
 //! |---|---|---|
 //! | [`app`] | axum router: TEA endpoints, `/.well-known/tea`, `/healthz` | `app.py`, `routes/tea.py` |
 //! | [`config`] | Settings from `SPRINGBOARD_*` variables, actuator targets file | `config.py` |
-//! | [`store`] | SQLite storage of records and metadata | `db.py`, `store.py` |
-//! | [`blobs`] | SBOM content on disk, addressed by SHA-256 | |
+//! | [`store`] | DuckDB storage of records and metadata | `db.py`, `store.py` |
+//! | [`blobs`] | SBOM content on disk, addressed by SHA-256; streamed, never held in memory | |
 //! | [`resolver`] | Bounded, single-flight on-demand resolution | `lookup.py`, `jobs.py`, `worker.py` |
 //! | [`ingest`] | Resolve one jar or actuator target into stored records | `ingest.py` |
 //! | [`tea`] | Pure builders from stored records to [`libtea_core`] models | `tea.py` |
