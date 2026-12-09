@@ -21,17 +21,17 @@ cargo fmt --all                              # max_width 120
 cargo deny check                             # advisories, licenses, sources
 ```
 
-MSRV is 1.89 (rusqlite 0.41+ needs it); CI tests it. Keep `rust-version` in `Cargo.toml` and the CI matrix in step.
+MSRV is 1.89 (duckdb needs 1.88); CI tests it. Keep `rust-version` in `Cargo.toml` and the CI matrix in step.
 
 ## Architecture
 
-The rule, as in pypi-tea: **a lookup of a stored release never goes upstream**, and upstream work is bounded. Records and metadata are in SQLite; SBOM content is on disk in `blobs.rs`, never in SQLite.
+The rule, as in pypi-tea: **a lookup of a stored release never goes upstream**, and upstream work is bounded. Records and metadata are in DuckDB; SBOM content is on disk in `blobs.rs`, never in the database. **An SBOM is untrusted input of any size and is never held in memory**: it is streamed from the zip member or HTTP body to a staging file (hashed, compressed and size-capped as it goes), inspected from a 64 KiB prefix plus one streaming serde pass, and streamed back out on download.
 
 ```
 main.rs        CLI: serve / lookup / poll
 app.rs         axum router, every TEA endpoint, paging and sorting, errors   (py: app.py, routes/tea.py)
 config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py: config.py)
-store.rs       All SQL. One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
+store.rs       All SQL (DuckDB). One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
 blobs.rs       SBOM content: one gzip file per distinct SBOM under SPRINGBOARD_SBOM_DIR, named by SHA-256, verified on read
 resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
 ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
@@ -50,13 +50,14 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 ## Key rules
 
 - Handlers never do upstream I/O directly; only the resolver does.
-- Never put SBOM content in SQLite. `Store::save_component` writes it to the `BlobStore` (under the database lock, before the commit) and `sboms` stores only the digest; never change the file layout or naming without a migration.
+- Never put SBOM content in the database, and never read a whole SBOM into memory (no `read_to_end`, `Vec<u8>` of content, `serde_json::Value` of a document). Stream through `AsyncBlobWriter` / `StagedBlob::reader` / `VerifiedReader`. `Store::save_component` moves staged blobs into place under the database lock, before the commit, and `sboms` stores only the digest.
+- DuckDB: `BIGINT` (not `INTEGER`, which is 32-bit), sequences for `pos`, `$n` parameters.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.
 - Page tokens carry the query state (path, id filter, sort) and are rejected with `INVALID_PAGE_TOKEN` for any other query.
 - A UUID derives from a component key (`maven:<g>:<a>:<v>:<classifier>:<type>` or `actuator:<target>:<version>`) or a product PURL; never change the derivation, it would change every public UUID.
 - `FetchError` (network, 5xx, misbehaving server) is never stored; a corrupt jar is stored with `error` set; a 404 is remembered in `missing`.
 - PURL qualifiers never choose the host: `repository_url` is ignored.
-- Never use `chrono` (unmaintained); timestamps are `jiff`.
+- Never use `chrono` (unmaintained); timestamps are `jiff`. It is in the dependency tree only through duckdb -> arrow, ignored in `deny.toml` for that reason alone.
 - `libtea-core` (and the dev-dependency `libtea-client`) come from sbomify/libtea-rs pinned by `rev` to a `master` commit that has the model constructors (sbomify/libtea-rs#118) and later fixes; `deny.toml` allows only that git source. Switch to crates.io once a release has the constructors.
 - libtea-core models are `#[non_exhaustive]`: build them with `new(...)` and set optional fields afterwards, never with struct literals.
 

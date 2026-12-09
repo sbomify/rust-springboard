@@ -16,7 +16,7 @@ What pypi-tea does that rust-springboard doesn't yet, and other things left out 
 
 ## Other
 
-- **Reader connection pool.** One SQLite connection behind a mutex is enough for index lookups; a pool of read-only connections would let reads proceed during a write.
+- **Reader connection pool.** One DuckDB connection behind a mutex is enough for index lookups; a pool of read-only connections would let reads proceed during a write.
 - **Collection history for actuator targets.** A re-poll at the same version replaces the SBOMs in place, keeping version 1. Bumping the collection version (`ARTIFACT_UPDATED`) when content changes would be more faithful to TEA.
 - **CycloneDX sidecar SBOMs** published next to jars (`<artifact>-<version>-cyclonedx.json`) by the CycloneDX Maven plugin, for projects that publish the SBOM rather than embed it.
 - **Snapshot versions**, which repositories publish under timestamped file names listed in `maven-metadata.xml`.

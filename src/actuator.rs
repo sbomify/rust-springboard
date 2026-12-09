@@ -7,23 +7,25 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 
+use crate::blobs::{AsyncBlobWriter, BlobStore, StagedBlob};
 use crate::config::ActuatorTarget;
-use crate::jar::MAX_SBOMS;
-use crate::maven::{FetchError, read_bounded};
-use crate::sbom_format::{self, Detected};
+use crate::jar::{MAX_SBOMS, inspect_staged};
+use crate::maven::{FetchError, read_bounded, stream_bounded};
+use crate::sbom_format::Inspection;
 
-/// Largest SBOM read from an actuator.
+/// Largest SBOM stored from an actuator. SBOMs are streamed to disk, never held in memory, so this
+/// bounds disk use per SBOM, not memory.
 pub const MAX_SBOM_BYTES: u64 = 32 * 1024 * 1024;
 
-/// An SBOM served by an actuator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An SBOM served by an actuator, staged on disk.
+#[derive(Debug)]
 pub struct ActuatorSbom {
     /// The SBOM id (`application`, or an additional SBOM's name).
     pub id: String,
-    /// Detected format.
-    pub detected: Detected,
-    /// The content.
-    pub content: Vec<u8>,
+    /// Detected format and subject.
+    pub inspection: Inspection,
+    /// The content, staged in the blob store.
+    pub staged: StagedBlob,
 }
 
 #[derive(Deserialize)]
@@ -53,10 +55,15 @@ fn headers(target: &ActuatorTarget) -> Result<HeaderMap, FetchError> {
     Ok(map)
 }
 
-/// Fetch every SBOM a target serves. Ids whose content is not a CycloneDX or SPDX document are skipped.
-pub async fn fetch(client: &reqwest::Client, target: &ActuatorTarget) -> Result<Vec<ActuatorSbom>, FetchError> {
+/// Fetch every SBOM a target serves, streaming each into `blobs`. Ids whose content is not a
+/// CycloneDX or SPDX document are skipped. An SBOM over [`MAX_SBOM_BYTES`] fails the poll.
+pub async fn fetch(
+    client: &reqwest::Client,
+    target: &ActuatorTarget,
+    blobs: &BlobStore,
+) -> Result<Vec<ActuatorSbom>, FetchError> {
     let headers = headers(target)?;
-    let get = async |url: Url, max: u64| -> Result<Vec<u8>, FetchError> {
+    let get = async |url: Url| -> Result<(String, reqwest::Response), FetchError> {
         let shown = url.to_string();
         let resp = client
             .get(url)
@@ -67,19 +74,26 @@ pub async fn fetch(client: &reqwest::Client, target: &ActuatorTarget) -> Result<
         if !resp.status().is_success() {
             return Err(FetchError(format!("{shown}: HTTP {}", resp.status())));
         }
-        read_bounded(resp, &shown, max)
-            .await?
-            .ok_or_else(|| FetchError(format!("{shown}: response over {max} bytes")))
+        Ok((shown, resp))
     };
 
-    let list = get(endpoint(&target.url, &["sbom"])?, 64 * 1024).await?;
+    let (shown, resp) = get(endpoint(&target.url, &["sbom"])?).await?;
+    let list = read_bounded(resp, &shown, 64 * 1024)
+        .await?
+        .ok_or_else(|| FetchError(format!("{shown}: response over 64 KiB")))?;
     let SbomIds { ids } = serde_json::from_slice(&list)
         .map_err(|e| FetchError(format!("target {}: /sbom is not an SBOM id list: {e}", target.name)))?;
     let mut sboms = Vec::new();
     for id in ids.into_iter().take(MAX_SBOMS) {
-        let content = get(endpoint(&target.url, &["sbom", &id])?, MAX_SBOM_BYTES).await?;
-        if let Some(detected) = sbom_format::detect(&content) {
-            sboms.push(ActuatorSbom { id, detected, content });
+        let (shown, resp) = get(endpoint(&target.url, &["sbom", &id])?).await?;
+        let storing = |e| FetchError(format!("{shown}: storing the SBOM: {e}"));
+        let mut writer = AsyncBlobWriter::new(blobs, MAX_SBOM_BYTES).await.map_err(storing)?;
+        if !stream_bounded(resp, &shown, MAX_SBOM_BYTES, &mut writer).await? {
+            return Err(FetchError(format!("{shown}: SBOM over {MAX_SBOM_BYTES} bytes")));
+        }
+        let staged = writer.finish().await.map_err(storing)?;
+        if let Some((inspection, staged)) = inspect_staged(staged).await.map_err(storing)? {
+            sboms.push(ActuatorSbom { id, inspection, staged });
         } else {
             tracing::warn!(target = %target.name, %id, "actuator SBOM is not CycloneDX or SPDX; skipped");
         }

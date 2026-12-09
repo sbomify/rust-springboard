@@ -4,6 +4,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained (not vulnerable). It is not used by this crate (timestamps are jiff);
+    # it arrives only through duckdb -> arrow, which depends on it unconditionally. Drop this once
+    # arrow moves off chrono, or if the store moves to libduckdb-sys directly.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via duckdb -> arrow; unmaintained, not a vulnerability" },
+]
 
 [licenses]
 version = 2

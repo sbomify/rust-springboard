@@ -1,6 +1,6 @@
 //! On-demand resolution, bounded so traffic can't turn into unbounded upstream work.
 //!
-//! - A lookup of a stored release never leaves SQLite.
+//! - A lookup of a stored release never goes upstream.
 //! - A lookup of an unknown archive starts one resolution per archive (concurrent lookups of the same
 //!   archive share it), waits at most `resolve_wait`, then answers [`LookupError::Pending`]; the
 //!   resolution carries on and stores its result for the next lookup.
@@ -174,7 +174,7 @@ impl Resolver {
             return Outcome::Failed("shutting down".to_owned());
         };
         let started = std::time::Instant::now();
-        match ingest::maven(repo, coords).await {
+        match ingest::maven(repo, coords, self.0.store.blobs()).await {
             Ok(Some(resolved)) => {
                 let sboms = resolved.component.sboms.len();
                 match self.save(resolved).await {
@@ -203,12 +203,13 @@ impl Resolver {
         self.0
             .store
             .call(move |s| {
-                s.save_component(
-                    &resolved.product_purl,
-                    &resolved.product_name,
-                    &resolved.component,
-                    &resolved.contents,
-                )
+                let Resolved {
+                    product_purl,
+                    product_name,
+                    component,
+                    contents,
+                } = resolved;
+                s.save_component(&product_purl, &product_name, &component, contents)
             })
             .await
     }
@@ -218,7 +219,7 @@ impl Resolver {
         let Ok(_permit) = self.0.permits.acquire().await else {
             return Err(IngestError::Unusable("shutting down".to_owned()));
         };
-        let resolved = ingest::actuator(&self.0.client, target).await?;
+        let resolved = ingest::actuator(&self.0.client, target, self.0.store.blobs()).await?;
         let (version, sboms) = (resolved.component.version.clone(), resolved.component.sboms.len());
         self.save(resolved)
             .await

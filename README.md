@@ -32,7 +32,7 @@ SBOMs come from two sources:
 ```mermaid
 graph LR
     Client -->|TEI / PURL| API["rust-springboard<br/>(axum)"]
-    API <-->|reads| DB[("SQLite (WAL)<br/>records, metadata")]
+    API <-->|reads| DB[("DuckDB<br/>records, metadata")]
     API -->|downloads| Blobs[("SBOM files<br/>by SHA-256")]
     API -->|unknown release| Resolver
     Resolver -->|range requests| Maven["Maven repository"]
@@ -43,7 +43,7 @@ graph LR
 
 Traffic can't turn into unbounded upstream work:
 
-- **Stored releases never go upstream.** Records and metadata are in SQLite; SBOM content is on disk (below).
+- **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
 - **One resolution per jar.** Concurrent lookups of the same jar share one resolution, and at most `SPRINGBOARD_WORKER_CONCURRENCY` resolutions reach upstream at once.
 - **Lookups are bounded.** A lookup of an unknown release waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The resolution carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` resolutions are in flight, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
@@ -54,7 +54,7 @@ Traffic can't turn into unbounded upstream work:
 ```bash
 git clone https://github.com/sbomify/rusty-springboard.git
 cd rusty-springboard
-cargo run --release              # serves http://localhost:8000, writes springboard.db and sboms/
+cargo run --release              # serves http://localhost:8000, writes springboard.duckdb and sboms/
 
 # Or resolve one release from the command line:
 cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
@@ -62,13 +62,16 @@ cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
 
 ### SBOM storage
 
-SBOM documents are not stored in SQLite. Each distinct SBOM is one gzip file under `SPRINGBOARD_SBOM_DIR`, named by the SHA-256 of its content and fanned out by the first two byte pairs (`sboms/ab/cd/abcd….gz`), so no directory grows past 65 536 entries. SQLite keeps only which artifact points at which digest.
+SBOM documents are never stored in the database and never held in memory: an SBOM is untrusted input of any size. Each distinct SBOM is one gzip file under `SPRINGBOARD_SBOM_DIR`, named by the SHA-256 of its content and fanned out by the first two byte pairs (`sboms/ab/cd/abcd….gz`), so no directory grows past 65 536 entries. DuckDB keeps only which artifact points at which digest.
+
+- **Streamed in.** A jar member is fetched 1 MiB at a time and inflated as it arrives; an actuator response is read chunk by chunk. Either way the content goes straight to a staging file, hashed, compressed and counted against a hard 32 MiB cap as it goes. A repository that ignores `Range` has its whole archive spooled to a scratch file, not memory.
+- **Inspected without loading.** The format is recognised from the first 64 KiB, plus, for JSON, one streaming pass that keeps only a few short top-level fields (and `metadata.component`) and skips everything else as it parses.
+- **Streamed out.** Downloads are read from disk 64 KiB at a time, with `Content-Length` set; at most four chunks are in flight per download.
 
 - **Deduplicated.** Identical SBOMs share one file.
 - **Crash-safe.** A file is written to a temporary name, flushed and renamed into place, before the database row that points at it is committed.
-- **Verified.** Every read is checked against the file's name; a mismatch is an error, not served.
+- **Verified.** Every read is hashed as it streams; content that does not match the file's name ends the response with an error, so a client never receives a tampered SBOM as complete.
 - **Cleaned up.** When a component is stored again, files no artifact points at any more are deleted.
-- **Migrated.** A database from an earlier version, with SBOM content inline, is moved to the directory on startup in one transaction, then vacuumed.
 
 Back up the database and the directory together. Both must be on persistent storage.
 
@@ -78,7 +81,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 
 | Variable | Default | Description |
 |---|---|---|
-| `SPRINGBOARD_DATABASE_PATH` | `springboard.db` | SQLite database file: records and metadata |
+| `SPRINGBOARD_DATABASE_PATH` | `springboard.duckdb` | DuckDB database file: records and metadata |
 | `SPRINGBOARD_SBOM_DIR` | `sboms` | Directory of SBOM content (see [SBOM storage](#sbom-storage)) |
 | `SPRINGBOARD_SERVER_ROOT_URL` | `http://localhost:8000` | Public root URL, used in discovery responses and `Content-Location` |
 | `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
@@ -192,7 +195,7 @@ cargo deny check
 
 The integration tests run the real server against a fake Maven repository (wiremock, with `Range` support) and fake actuators, and drive it with `libtea-client`.
 
-MSRV is Rust 1.89, set by rusqlite.
+MSRV is Rust 1.89. DuckDB is compiled from source (C++, bundled), so a cold build takes several minutes; `Cargo.toml` turns off its debug info, which would otherwise be gigabytes.
 
 ### libtea dependency
 

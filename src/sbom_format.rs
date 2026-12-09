@@ -1,6 +1,16 @@
 //! SBOM format detection, from the content, never the file name.
+//!
+//! An SBOM is untrusted input of any size, so detection never needs the whole document in memory.
+//! XML and SPDX tag-value are recognised from the start of the content (the prefix a
+//! [`StagedBlob`](crate::blobs::StagedBlob) keeps). JSON is read in one streaming pass that keeps
+//! only a few short top-level fields and `metadata.component`; every other value is skipped as it
+//! is parsed, without being buffered. That pass also checks the whole document is well-formed JSON.
 
-use serde_json::Value;
+use std::fmt;
+use std::io::Read;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 /// CycloneDX JSON media type.
 pub const CYCLONEDX_JSON: &str = "application/vnd.cyclonedx+json";
@@ -28,39 +38,217 @@ impl Detected {
     }
 }
 
-/// Detect the format of an SBOM. `None` when the content is not a CycloneDX or SPDX document.
-#[must_use]
-pub fn detect(content: &[u8]) -> Option<Detected> {
-    let text = std::str::from_utf8(content).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
-    match text.as_bytes().first()? {
-        b'{' => detect_json(text),
-        b'<' => detect_xml(text),
-        _ => detect_spdx_tag_value(text),
+/// The subject of an SBOM: its `metadata.component` (CycloneDX JSON).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Subject {
+    /// `metadata.component.name`.
+    pub name: Option<String>,
+    /// `metadata.component.version`.
+    pub version: Option<String>,
+    /// `metadata.component.purl`.
+    pub purl: Option<String>,
+}
+
+/// What [`inspect`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inspection {
+    /// The format.
+    pub detected: Detected,
+    /// The document's subject, if it names one.
+    pub subject: Subject,
+}
+
+/// Longest string kept from a JSON document (a format, version, name or PURL). A longer one makes
+/// the document unrecognised.
+const MAX_FIELD_BYTES: usize = 4096;
+
+/// The valid UTF-8 start of `prefix`. A multi-byte character cut by the end of the prefix is
+/// dropped; invalid UTF-8 anywhere else is `None`.
+fn utf8_prefix(prefix: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(prefix) {
+        Ok(text) => Some(text),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&prefix[..e.valid_up_to()]).ok(),
+        Err(_) => None,
     }
 }
 
-fn detect_json(text: &str) -> Option<Detected> {
-    let doc: Value = serde_json::from_str(text).ok()?;
-    let obj = doc.as_object()?;
-    let str_field = |k: &str| obj.get(k).and_then(Value::as_str);
-    if str_field("bomFormat") == Some("CycloneDX") {
-        let version = str_field("specVersion").unwrap_or("unknown");
-        return Some(Detected::new(format!("CycloneDX/{version}"), CYCLONEDX_JSON));
+/// Recognise an SBOM from the start of its content, `prefix`, and `full`, which opens a stream of
+/// the whole content (read only for JSON). `None` when the content is not a CycloneDX or SPDX
+/// document. Blocking: run it on the blocking pool.
+pub fn inspect<R: Read>(prefix: &[u8], full: impl FnOnce() -> Option<R>) -> Option<Inspection> {
+    let text = utf8_prefix(prefix)?;
+    let has_bom = text.starts_with('\u{feff}');
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    let plain = |detected| Inspection {
+        detected,
+        subject: Subject::default(),
+    };
+    match text.as_bytes().first()? {
+        b'{' => {
+            let mut reader = full()?;
+            if has_bom {
+                // serde_json does not skip a byte order mark.
+                reader.read_exact(&mut [0u8; 3]).ok()?;
+            }
+            inspect_json(reader)
+        }
+        b'<' => detect_xml(text).map(plain),
+        _ => detect_spdx_tag_value(text).map(plain),
     }
-    if let Some(version) = str_field("spdxVersion").and_then(|v| v.strip_prefix("SPDX-")) {
-        return Some(Detected::new(format!("SPDX/{version}"), SPDX_JSON));
+}
+
+/// Recognise an SBOM held in memory. For tests and small, already-bounded content.
+#[must_use]
+pub fn detect(content: &[u8]) -> Option<Detected> {
+    inspect(content, || Some(content)).map(|i| i.detected)
+}
+
+/// A string of at most [`MAX_FIELD_BYTES`].
+struct Short(String);
+
+impl<'de> Deserialize<'de> for Short {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.len() > MAX_FIELD_BYTES {
+            return Err(de::Error::custom("field too long"));
+        }
+        Ok(Self(s))
     }
-    // SPDX 3: JSON-LD with an SpdxDocument in its @graph.
-    let is_spdx3 = obj
-        .get("@context")
-        .and_then(Value::as_str)
-        .is_some_and(|c| c.contains("spdx.org"))
-        || obj.get("@graph").and_then(Value::as_array).is_some_and(|g| {
-            g.iter()
-                .any(|n| n.get("type").and_then(Value::as_str) == Some("SpdxDocument"))
-        });
-    is_spdx3.then(|| Detected::new("SPDX/3.0".to_owned(), SPDX_JSON))
+}
+
+/// Whether a value mentions `needle`: a string containing it, or an array with such a string.
+/// Anything else is skipped.
+struct Mentions<const SPDX_DOCUMENT: bool>(bool);
+
+impl<'de, const SPDX_DOCUMENT: bool> Deserialize<'de> for Mentions<SPDX_DOCUMENT> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const S: bool>;
+        impl<'de, const S: bool> Visitor<'de> for V<S> {
+            type Value = Mentions<S>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Mentions(if S { v == "SpdxDocument" } else { v.contains("spdx.org") }))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(Mentions(m)) = seq.next_element::<Mentions<S>>()? {
+                    found |= m;
+                }
+                Ok(Mentions(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Mentions(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Mentions(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Mentions(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Mentions(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Mentions(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Mentions(false))
+            }
+        }
+        d.deserialize_any(V::<SPDX_DOCUMENT>)
+    }
+}
+
+/// An SPDX 3 `@graph` node: only its `type` is read.
+#[derive(Deserialize)]
+struct GraphNode {
+    #[serde(rename = "type", default)]
+    kind: Mentions<true>,
+}
+
+/// Whether a `@graph` holds an `SpdxDocument` node. A non-array is skipped.
+#[derive(Default)]
+struct Graph(bool);
+
+impl<'de> Deserialize<'de> for Graph {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Graph;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON-LD @graph")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(node) = seq.next_element::<Option<GraphNode>>()? {
+                    found |= node.is_some_and(|n| n.kind.0);
+                }
+                Ok(Graph(found))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+impl<const S: bool> Default for Mentions<S> {
+    fn default() -> Self {
+        Self(false)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct JsonComponent {
+    name: Option<Short>,
+    version: Option<Short>,
+    purl: Option<Short>,
+}
+
+#[derive(Deserialize, Default)]
+struct JsonMetadata {
+    #[serde(default)]
+    component: Option<JsonComponent>,
+}
+
+/// The top-level fields detection needs. Everything else is skipped while it is parsed.
+#[derive(Deserialize)]
+struct JsonHead {
+    #[serde(rename = "bomFormat")]
+    bom_format: Option<Short>,
+    #[serde(rename = "specVersion")]
+    spec_version: Option<Short>,
+    #[serde(rename = "spdxVersion")]
+    spdx_version: Option<Short>,
+    #[serde(rename = "@context", default)]
+    context: Mentions<false>,
+    #[serde(rename = "@graph", default)]
+    graph: Graph,
+    #[serde(default)]
+    metadata: Option<JsonMetadata>,
+}
+
+fn inspect_json(reader: impl Read) -> Option<Inspection> {
+    let head: JsonHead = serde_json::from_reader(reader).ok()?;
+    let component = head.metadata.and_then(|m| m.component).unwrap_or_default();
+    let subject = Subject {
+        name: component.name.map(|s| s.0),
+        version: component.version.map(|s| s.0),
+        purl: component.purl.map(|s| s.0),
+    };
+    let detected = if head.bom_format.as_ref().is_some_and(|f| f.0 == "CycloneDX") {
+        let version = head.spec_version.map_or_else(|| "unknown".to_owned(), |v| v.0);
+        Detected::new(format!("CycloneDX/{version}"), CYCLONEDX_JSON)
+    } else if let Some(version) = head.spdx_version.as_ref().and_then(|v| v.0.strip_prefix("SPDX-")) {
+        Detected::new(format!("SPDX/{version}"), SPDX_JSON)
+    } else if head.context.0 || head.graph.0 {
+        // SPDX 3: JSON-LD with an spdx.org context or an SpdxDocument in its @graph.
+        Detected::new("SPDX/3.0".to_owned(), SPDX_JSON)
+    } else {
+        return None;
+    };
+    Some(Inspection { detected, subject })
 }
 
 /// The root element's start tag, after the prolog, comments and doctype.
@@ -159,6 +347,45 @@ mod tests {
         ] {
             assert_eq!(detect(content), None);
         }
+    }
+
+    #[test]
+    fn subject_and_streaming_skip() {
+        // A large, deeply irrelevant document: the parts that aren't needed are skipped.
+        let filler = "x".repeat(200_000);
+        let doc = format!(
+            r#"{{"components":[{{"name":"{filler}"}}],"bomFormat":"CycloneDX","specVersion":"1.6",
+               "metadata":{{"component":{{"name":"orders","version":"2.1.0","purl":"pkg:maven/com.example/orders@2.1.0","x":[1]}}}}}}"#
+        );
+        let i = inspect(&doc.as_bytes()[..100], || Some(doc.as_bytes())).unwrap();
+        assert_eq!(i.detected.format, "CycloneDX/1.6");
+        assert_eq!(i.subject.name.as_deref(), Some("orders"));
+        assert_eq!(i.subject.purl.as_deref(), Some("pkg:maven/com.example/orders@2.1.0"));
+    }
+
+    #[test]
+    fn rejects_malformed_and_oversized_fields() {
+        // Truncated JSON is not an SBOM, even with a valid-looking start.
+        assert_eq!(detect(br#"{"bomFormat":"CycloneDX","specVersion":"1.6","comp"#), None);
+        let long = format!(r#"{{"bomFormat":"CycloneDX","specVersion":"{}"}}"#, "1".repeat(5000));
+        assert_eq!(detect(long.as_bytes()), None);
+        // Deeply nested values that are skipped are skipped iteratively: no stack overflow.
+        let deep = format!(
+            r#"{{"bomFormat":"CycloneDX","x":{}{}}}"#,
+            "[".repeat(100_000),
+            "]".repeat(100_000)
+        );
+        assert!(detect(deep.as_bytes()).is_some());
+        // In a value that is read, nesting past serde_json's recursion limit is rejected.
+        let deep = format!(r#"{{"@context":{}{}}}"#, "[".repeat(10_000), "]".repeat(10_000));
+        assert_eq!(detect(deep.as_bytes()), None);
+    }
+
+    #[test]
+    fn prefix_may_split_a_multibyte_character() {
+        let tv = "SPDXVersion: SPDX-2.3\nPackageName: é";
+        let cut = &tv.as_bytes()[..tv.len() - 1];
+        assert_eq!(inspect(cut, || None::<&[u8]>).unwrap().detected.format, "SPDX/2.3");
     }
 
     #[test]
