@@ -36,8 +36,8 @@ blobs.rs       SBOM content: one gzip file per distinct SBOM under SPRINGBOARD_S
 resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
 ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
 tea.rs         Pure builders from records to libtea-core models                (py: tea.py)
-maven.rs       Repository client: suffix-range open, RemoteSource, checksums (py: services/pypi.py, wheel_reader.py)
-zip.rs         ZIP reader over a ByteSource (ranges or in-memory), ZIP64, CRC check
+maven.rs       Repository client: suffix-range open, RemoteSource (spools to disk without Range), checksums (py: services/pypi.py, wheel_reader.py)
+zip.rs         ZIP reader over a ByteSource (ranges or a scratch file), ZIP64, CRC check; copy_entry streams a member
 jar.rs         Manifest parsing, which members are SBOMs
 actuator.rs    GET /sbom and /sbom/{id}
 sbom_format.rs Content-based format detection                                (py: services/sbom_format.py)

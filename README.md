@@ -24,10 +24,10 @@ SBOMs come from two sources:
 
 - **Maven repositories** (Maven Central by default, or a Nexus or Artifactory). On a lookup of an unknown release, the server:
   1. reads the end of the jar with one suffix `Range` request, which gives the file size and usually the whole ZIP central directory
-  2. reads the manifest and every member that `Sbom-Location` names or that sits under `META-INF/sbom/`, with one range request each. A 70 MB jar costs a few KB.
-  3. detects each SBOM's format from its content (CycloneDX JSON or XML, SPDX JSON, tag-value or RDF)
-  4. stores the result. A released jar never changes, so the server never fetches it again.
-- **Actuator endpoints.** Running applications listed in a targets file are polled at `/actuator/sbom`. The release is identified from the `application` SBOM's `metadata.component` (its `purl`, or `version`). A release that an actuator reports is answered without asking the repository.
+  2. reads the manifest, then streams every member that `Sbom-Location` names or that sits under `META-INF/sbom/` straight to disk: fetched in 1 MiB range requests and inflated as it arrives, never held in memory. A 70 MB jar costs a few KB.
+  3. detects each SBOM's format from its content (CycloneDX JSON or XML, SPDX JSON, tag-value or RDF), from the first 64 KiB plus, for JSON, one streaming pass
+  4. stores the result: records in DuckDB, SBOM content as files on disk. A released jar never changes, so the server never fetches it again.
+- **Actuator endpoints.** Running applications listed in a targets file are polled at `/actuator/sbom`; each SBOM is streamed to disk the same way. The release is identified from the `application` SBOM's `metadata.component` (its `purl`, or `version`). A release that an actuator reports is answered without asking the repository.
 
 ```mermaid
 graph LR
@@ -41,13 +41,14 @@ graph LR
     Resolver -->|SBOM content| Blobs
 ```
 
-Traffic can't turn into unbounded upstream work:
+Traffic can't turn into unbounded upstream work, and no SBOM can exhaust memory:
 
 - **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
 - **One resolution per jar.** Concurrent lookups of the same jar share one resolution, and at most `SPRINGBOARD_WORKER_CONCURRENCY` resolutions reach upstream at once.
 - **Lookups are bounded.** A lookup of an unknown release waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The resolution carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` resolutions are in flight, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
 - **Every request has a deadline** (`SPRINGBOARD_REQUEST_TIMEOUT_SECONDS`).
+- **SBOMs are never held in memory.** An SBOM is untrusted input of any size: it is streamed in, inspected, stored and served without ever being read whole, and each one is capped at 32 MiB on disk ([SBOM storage](#sbom-storage)).
 
 ## Quick start
 
@@ -91,7 +92,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Resolutions talking to upstream at once |
 | `SPRINGBOARD_REQUEST_TIMEOUT_SECONDS` | `30` | Hard per-request deadline |
 | `SPRINGBOARD_UPSTREAM_TIMEOUT_SECONDS` | `30` | Timeout of one upstream HTTP request |
-| `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, from a repository that ignores `Range` |
+| `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, to a scratch file on disk, from a repository that ignores `Range` |
 | `SPRINGBOARD_MISSING_RETRY_SECONDS` | `3600` | How long a missing jar is remembered |
 | `SPRINGBOARD_ACTUATOR_TARGETS` | unset | Actuator targets file (TOML, below) |
 | `SPRINGBOARD_ACTUATOR_POLL_SECONDS` | `900` | How often actuator targets are polled |

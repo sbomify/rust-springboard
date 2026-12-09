@@ -51,7 +51,7 @@ pub struct Settings {
     pub worker_concurrency: usize,
     /// Hard deadline of one API request.
     pub request_timeout: Duration,
-    /// Largest archive downloaded whole, from a repository that ignores `Range`.
+    /// Largest archive downloaded whole (to a scratch file on disk), from a repository that ignores `Range`.
     pub max_archive_bytes: u64,
     /// How long a release the repository does not have is remembered as missing.
     pub missing_retry: Duration,

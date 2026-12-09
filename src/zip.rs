@@ -2,8 +2,9 @@
 //! wire.
 //!
 //! The parser is written against [`ByteSource`]: a remote file read with HTTP range requests
-//! ([`crate::maven`]), or a whole file in memory when the repository ignores `Range`. It handles
-//! ZIP64, stored and deflated members, and checks each member's CRC-32.
+//! ([`crate::maven`]), or a scratch file on disk when the repository ignores `Range`. It handles
+//! ZIP64, stored and deflated members, and checks each member's CRC-32. SBOM members are streamed
+//! with [`Archive::copy_entry`], never read whole.
 
 use std::future::Future;
 use std::io::Read;
