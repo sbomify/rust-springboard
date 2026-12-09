@@ -6,7 +6,7 @@ use common::{cyclonedx, spdx, start};
 use libtea_client::FileDownloadOptions;
 use libtea_core::enums::IdentifierType;
 use libtea_core::{IntegrityOutcome, ListParams};
-use rust_springboard::config::parse_targets;
+use rusty_springboard::config::parse_targets;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,7 +30,7 @@ async fn actuator(app: &MockServer, application: Vec<u8>) {
         .await;
 }
 
-fn target(app: &MockServer, extra: &str) -> rust_springboard::config::ActuatorTarget {
+fn target(app: &MockServer, extra: &str) -> rusty_springboard::config::ActuatorTarget {
     parse_targets(&format!(
         "[[target]]\nname = \"orders\"\nurl = \"{}/actuator\"\nheaders = {{ Authorization = \"Bearer s3cret\" }}\n{extra}",
         app.uri()

@@ -1,6 +1,6 @@
 # Deferred
 
-What pypi-tea does that rust-springboard doesn't yet, and other things left out of the first version.
+What pypi-tea does that rusty-springboard doesn't yet, and other things left out of the first version.
 
 ## From pypi-tea
 
@@ -8,7 +8,7 @@ What pypi-tea does that rust-springboard doesn't yet, and other things left out 
 - **Statistics** (`/stats`, dashboard) and usage counters.
 - **Analytics** (PostHog) and **error tracking** (Sentry).
 - **Vulnerability scanning** of stored SBOMs with osv-scanner.
-- **Schema validation** of SBOMs (pypi-tea validates CycloneDX and SPDX JSON). rust-springboard detects the format only.
+- **Schema validation** of SBOMs (pypi-tea validates CycloneDX and SPDX JSON). rusty-springboard detects the format only.
 - **Scheduled refresh**: re-checking known products for new versions (`maven-metadata.xml`) and backfill.
 - **Separate API and worker processes** over a shared jobs table. Here, resolution runs in-process, bounded by a semaphore and the pending limit; a restart loses in-flight resolutions (lookups simply start them again).
 - **Deployment files** (systemd units, setup script), and a container image.

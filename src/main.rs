@@ -1,15 +1,15 @@
-//! `rust-springboard`: serve TEA for Spring Boot SBOMs, or resolve one PURL from the command line.
+//! `rusty-springboard`: serve TEA for Spring Boot SBOMs, or resolve one PURL from the command line.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use rust_springboard::app::{self, AppState};
-use rust_springboard::config::{self, Settings};
-use rust_springboard::maven::MavenRepository;
-use rust_springboard::purl::MavenCoordinates;
-use rust_springboard::resolver::Resolver;
-use rust_springboard::store::Store;
+use rusty_springboard::app::{self, AppState};
+use rusty_springboard::config::{self, Settings};
+use rusty_springboard::maven::MavenRepository;
+use rusty_springboard::purl::MavenCoordinates;
+use rusty_springboard::resolver::Resolver;
+use rusty_springboard::store::Store;
 use tracing_subscriber::EnvFilter;
 
 /// TEA server for the SBOMs Spring Boot embeds in its jars and serves from /actuator/sbom.
@@ -37,7 +37,7 @@ enum Command {
 
 fn build(settings: &Settings) -> Result<Resolver, String> {
     let client = reqwest::Client::builder()
-        .user_agent(rust_springboard::USER_AGENT)
+        .user_agent(rusty_springboard::USER_AGENT)
         // Only operator-configured upstreams receive requests and custom headers.
         .redirect(reqwest::redirect::Policy::none())
         .timeout(settings.upstream_timeout)
@@ -86,7 +86,7 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("{purl}: not found"))?;
-            let body = rust_springboard::tea::product_release_with_collection(&release);
+            let body = rusty_springboard::tea::product_release_with_collection(&release);
             println!("{}", serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?);
             Ok(())
         }
@@ -132,7 +132,7 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_springboard::config::ActuatorTarget;
+    use rusty_springboard::config::ActuatorTarget;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

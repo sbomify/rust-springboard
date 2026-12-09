@@ -45,4 +45,4 @@ pub mod zip;
 pub const TEA_VERSION: &str = "1.0.0";
 
 /// `User-Agent` sent upstream.
-pub const USER_AGENT: &str = concat!("rust-springboard/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("rusty-springboard/", env!("CARGO_PKG_VERSION"));

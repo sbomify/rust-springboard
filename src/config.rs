@@ -39,7 +39,7 @@ pub struct Settings {
     pub sbom_dir: PathBuf,
     /// Public root URL, used in discovery responses and `Content-Location`. No trailing slash.
     pub server_root_url: String,
-    /// Listen address of `rust-springboard serve`.
+    /// Listen address of `rusty-springboard serve`.
     pub bind: SocketAddr,
     /// Maven repository to read jars from; `None` (an empty variable) turns Maven lookups off.
     pub maven_repository_url: Option<Url>,

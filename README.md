@@ -1,11 +1,9 @@
-# rust-springboard
+# rusty-springboard
 
 [![CI](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml)
 [![License](https://img.shields.io/github/license/sbomify/rusty-springboard.svg)](https://github.com/sbomify/rusty-springboard/blob/master/LICENSE)
 
 A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
-
-The repository is `sbomify/rusty-springboard`; the crate and the binary are still called `rust-springboard`.
 
 Since [Spring Boot 3.3](https://spring.io/blog/2024/05/24/sbom-support-in-spring-boot-3-3/), a build with the CycloneDX plugin embeds the application's SBOM in its uber jar and names it in the manifest:
 
@@ -16,7 +14,7 @@ Sbom-Location: META-INF/sbom/application.cdx.json
 Sbom-Format: CycloneDX
 ```
 
-The running application serves the same SBOM, and any additional ones, from the `sbom` actuator endpoint (`GET /actuator/sbom` lists the ids, `GET /actuator/sbom/{id}` returns one). rust-springboard makes both discoverable through TEA. Give it a PURL like `pkg:maven/com.example/orders@2.1.0` and it returns the SBOMs.
+The running application serves the same SBOM, and any additional ones, from the `sbom` actuator endpoint (`GET /actuator/sbom` lists the ids, `GET /actuator/sbom/{id}` returns one). rusty-springboard makes both discoverable through TEA. Give it a PURL like `pkg:maven/com.example/orders@2.1.0` and it returns the SBOMs.
 
 ## How it works
 
@@ -31,7 +29,7 @@ SBOMs come from two sources:
 
 ```mermaid
 graph LR
-    Client -->|TEI / PURL| API["rust-springboard<br/>(axum)"]
+    Client -->|TEI / PURL| API["rusty-springboard<br/>(axum)"]
     API <-->|reads| DB[("DuckDB<br/>records, metadata")]
     API -->|downloads| Blobs[("SBOM files<br/>by SHA-256")]
     API -->|unknown release| Resolver
@@ -122,7 +120,7 @@ Actuator URLs are never published: an actuator component has no distribution.
 
 ## TEA endpoints
 
-rust-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.
+rusty-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.
 
 | Endpoint | Description |
 |---|---|
@@ -142,12 +140,12 @@ rust-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-ex
 | `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/1/download` | Download the SBOM |
 | `GET /healthz` | `200` when the database answers |
 
-How rust-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
+How rusty-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
 
 - **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. `-SNAPSHOT` versions are not supported: repositories publish them under timestamped file names.
 - **Paging.** Lists take `pageSize` (1 to 100, default 25) and return `hasNext` and `nextPageToken`. A token only works with the path, filters and sort that produced it. Otherwise the answer is `400 INVALID_PAGE_TOKEN`.
 - **Sorting.** `sortField` and `sortOrder` follow the spec, and ties are broken by `uuid`. Versions sort as strings. Across the whole catalog, `/productReleases` and `/componentReleases` sort only by `createdDate`; any other `sortField` there is `400 INVALID_REQUEST`.
-- **Dates.** `createdDate` is when rust-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
+- **Dates.** `createdDate` is when rusty-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
 - **Artifacts.** Each SBOM has one revision, version `1`. The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/1/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`. A new actuator poll at the same version replaces the content under the same UUID.
 - **Lifecycle (CLE).** Neither source publishes lifecycle data, so the `/cle` endpoints answer `404 NOT_IMPLEMENTED`.
 
