@@ -194,22 +194,33 @@ async fn sitemap_over_http() {
     assert!(shard.contains(&format!("<loc>{}/package/com.example/orders/1.0.0</loc>", server.root)));
     assert_eq!(get(&server, "/sitemap-2.xml").await.status(), 404);
 
+    // The gzipped shard is the same document. A page's lastmod moves when a job in the background
+    // (a signature check) changes it, so compare a plain and a gzipped fetch made back to back.
     let client = reqwest::Client::builder().no_gzip().build().unwrap();
-    let gz = client
-        .get(format!("{}/sitemap-1.xml", server.root))
-        .header("accept-encoding", "gzip")
-        .send()
-        .await
+    let mut last = (String::new(), String::new());
+    for _ in 0..50 {
+        let plain = get(&server, "/sitemap-1.xml").await.text().await.unwrap();
+        let gz = client
+            .get(format!("{}/sitemap-1.xml", server.root))
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz.headers()["content-encoding"], "gzip");
+        assert_eq!(gz.headers()["vary"], "Accept-Encoding");
+        let mut xml = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(gz.bytes().await.unwrap().as_ref()),
+            &mut xml,
+        )
         .unwrap();
-    assert_eq!(gz.headers()["content-encoding"], "gzip");
-    assert_eq!(gz.headers()["vary"], "Accept-Encoding");
-    let mut xml = String::new();
-    std::io::Read::read_to_string(
-        &mut flate2::read::GzDecoder::new(gz.bytes().await.unwrap().as_ref()),
-        &mut xml,
-    )
-    .unwrap();
-    assert_eq!(xml, shard);
+        if xml == plain {
+            return;
+        }
+        last = (plain, xml);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the gzipped sitemap never matched the plain one: {last:?}");
 }
 
 /// A resolver with no page upkeep task and no signature checks, so nothing but the test changes the
