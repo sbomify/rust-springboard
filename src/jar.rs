@@ -28,6 +28,12 @@ pub const MAX_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// Most SBOM candidates read from one archive.
 pub const MAX_SBOMS: usize = 32;
+/// Where Spring Boot nests the application's libraries (a jar, and a war).
+pub const NESTED_DIRS: [&str; 2] = ["BOOT-INF/lib/", "WEB-INF/lib/"];
+/// Most nested jars read from one archive.
+pub const MAX_NESTED_JARS: usize = 512;
+/// Nested jars read at a time.
+pub const NESTED_CONCURRENCY: usize = 8;
 
 /// The main attributes of a JAR manifest. Names compare case-insensitively, as the JAR spec says, and
 /// are stored lowercased.
@@ -135,16 +141,98 @@ impl Scan {
     }
 }
 
-/// Read the manifest and SBOMs of an archive.
+/// Read the manifest and SBOMs of an archive, and of the jars nested in it.
 ///
 /// A member that is too large or isn't an SBOM is noted in [`Scan::skipped`]; an archive that can't
 /// be read at all is an error.
 /// SBOM content is streamed into `blobs` as it is inflated; see [`Archive::copy_entry`].
-pub async fn scan<S: ByteSource + Sync>(
+///
+/// The libraries a Spring Boot archive nests (`BOOT-INF/lib/*.jar`, or `WEB-INF/lib/*.jar` in a
+/// war) are stored uncompressed, so each is read in place as an archive of its own, by range, and
+/// its SBOMs are found the same way. They are named `<nested jar>!/<member>`. At most
+/// [`MAX_NESTED_JARS`] are read, [`NESTED_CONCURRENCY`] at a time; one that is compressed or
+/// corrupt is noted in [`Scan::skipped`].
+pub async fn scan<S: ByteSource + Sync>(archive: &mut Archive<S>, blobs: &BlobStore) -> Result<Scan, ZipError<S::Error>>
+where
+    S::Error: Send,
+{
+    use futures_util::StreamExt as _;
+    let entries = archive.entries().await?;
+    let mut scan = scan_members(archive, &entries, blobs).await?;
+    let nested: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| NESTED_DIRS.iter().any(|d| e.name.starts_with(d)) && e.name.ends_with(".jar"))
+        .collect();
+    if nested.len() > MAX_NESTED_JARS {
+        scan.skipped.push((
+            NESTED_DIRS[0].to_owned(),
+            format!(
+                "{} nested jars; only the first {MAX_NESTED_JARS} are read",
+                nested.len()
+            ),
+        ));
+    }
+    let archive = &*archive;
+    // Owned entries: a closure over `&Entry` trips the higher-ranked lifetime check once the future
+    // has to be `Send`.
+    let nested: Vec<Entry> = nested.into_iter().take(MAX_NESTED_JARS).cloned().collect();
+    let mut results = futures_util::stream::iter(nested)
+        .map(|entry: Entry| async move {
+            let Some(slice) = archive.stored_member(&entry).await? else {
+                return Ok::<_, ZipError<S::Error>>((entry.name.clone(), None));
+            };
+            let mut inner = Archive::new(slice, None);
+            let found = match inner.entries().await {
+                Ok(e) => scan_members(&mut inner, &e, blobs).await,
+                Err(e) => Err(e),
+            };
+            match found {
+                Ok(found) => Ok((entry.name.clone(), Some(found))),
+                // A broken library doesn't make the application unreadable.
+                Err(ZipError::Corrupt(reason)) => {
+                    let mut s = Scan::default();
+                    s.skipped.push((entry.name.clone(), reason));
+                    Ok((entry.name.clone(), Some(s)))
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .buffered(NESTED_CONCURRENCY);
+    while let Some(result) = results.next().await {
+        let (jar, found) = result?;
+        let Some(found) = found else {
+            scan.skipped.push((jar, "nested jar is compressed".to_owned()));
+            continue;
+        };
+        for (path, reason) in found.skipped {
+            let path = if path == jar { path } else { format!("{jar}!/{path}") };
+            scan.skipped.push((path, reason));
+        }
+        for sbom in found.sboms {
+            if scan.sboms.len() >= MAX_SBOMS {
+                scan.skipped
+                    .push((format!("{jar}!/{}", sbom.path), format!("more than {MAX_SBOMS} SBOMs")));
+                continue;
+            }
+            scan.sboms.push(FoundSbom {
+                path: format!("{jar}!/{}", sbom.path),
+                ..sbom
+            });
+        }
+    }
+    Ok(scan)
+}
+
+/// The manifest and SBOMs of one archive, not looking inside nested jars.
+///
+/// A member that is too large or isn't an SBOM is noted in [`Scan::skipped`]; an archive that can't
+/// be read at all is an error.
+/// SBOM content is streamed into `blobs` as it is inflated; see [`Archive::copy_entry`].
+async fn scan_members<S: ByteSource + Sync>(
     archive: &mut Archive<S>,
+    entries: &[Entry],
     blobs: &BlobStore,
 ) -> Result<Scan, ZipError<S::Error>> {
-    let entries = archive.entries().await?;
     let by_name: BTreeMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
     let mut scan = Scan::default();
     if let Some(entry) = by_name.get(MANIFEST) {

@@ -97,6 +97,14 @@ Point `SPRINGBOARD_MAVEN_REPOSITORY_URL` at a Nexus or Artifactory repository an
 
 The credential goes only to URLs under the repository's base URL (same scheme, host, port and path prefix). That covers jars, range reads, checksums, `maven-metadata.xml`, POMs and `.asc` files. It never goes to a redirect target elsewhere, the keyserver, OSV or PostHog. Credentials are refused over plain `http`, except to `localhost`.
 
+### Nested SBOMs
+
+A Spring Boot archive nests its libraries in `BOOT-INF/lib/` (`WEB-INF/lib/` in a war), uncompressed. Each one is read in place by range, as an archive of its own, and the SBOMs it carries (`Sbom-Location`, `META-INF/sbom/`) are stored with the application's, named `<library jar>!/<member>`, for example `BOOT-INF/lib/lib-2.0.0.jar!/META-INF/sbom/bom.cdx.json`.
+
+- **Bounds.** At most 512 nested jars are read, 8 at a time, and 32 SBOMs per archive in all.
+- **Cost.** Each nested jar costs a local-header read and one tail read (its central directory). Its other members are never fetched.
+- **Skipped jars.** A compressed or corrupt nested jar is skipped with a log line. It doesn't make the application unreadable.
+
 ### Sidecar SBOMs
 
 Projects that publish their SBOM with the CycloneDX Maven plugin instead of embedding it attach it with classifier `cyclonedx`, beside the main archive: `<artifact>-<version>-cyclonedx.json` and `-cyclonedx.xml`. Both are stored with the main archive's other SBOMs, validated and served the same way. Classifier archives (`-exec.jar`) get none: the plugin attaches one SBOM per project.

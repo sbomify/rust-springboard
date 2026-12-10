@@ -92,7 +92,8 @@ async fn discovers_and_downloads_the_embedded_sbom() {
         .filter(|r| r.url.path() == format!("/maven2/{JAR}"))
         .collect();
     assert!(jar_requests.iter().all(|r| r.headers.contains_key("range")));
-    assert!(jar_requests.len() <= 4, "{} jar requests", jar_requests.len());
+    // The archive itself, plus its one nested library jar (local header, then its tail).
+    assert!(jar_requests.len() <= 4 + 2, "{} jar requests", jar_requests.len());
 
     // A second lookup is answered from the store.
     let before = repo.received_requests().await.unwrap().len();
@@ -577,4 +578,75 @@ async fn sidecar_sboms_published_beside_the_jar() {
     let release = server.resolver.release(&exec).await.unwrap().unwrap();
     let exec_component = release.components.iter().find(|c| c.name.contains("exec")).unwrap();
     assert!(exec_component.sboms.is_empty());
+}
+
+/// A zip of `members`, each `(name, content, stored)`.
+fn zip_of(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, content, stored) in members {
+        let method = if *stored {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        w.start_file(*name, SimpleFileOptions::default().compression_method(method))
+            .unwrap();
+        w.write_all(content).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn sboms_of_nested_library_jars() {
+    let lib_sbom = cyclonedx("org.example", "lib", "2.0.0");
+    let lib = zip_of(&[
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n", false),
+        ("META-INF/sbom/bom.cdx.json", &lib_sbom, false),
+    ]);
+    let plain_lib = zip_of(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n", false)]);
+    let app_sbom = cyclonedx("com.example", "demo", "1.0.0");
+    let manifest = b"Manifest-Version: 1.0\r\nSbom-Location: META-INF/sbom/application.cdx.json\r\n\r\n";
+    let jar = zip_of(&[
+        ("META-INF/MANIFEST.MF", manifest, false),
+        ("META-INF/sbom/application.cdx.json", &app_sbom, false),
+        ("BOOT-INF/lib/lib-2.0.0.jar", &lib, true),
+        ("BOOT-INF/lib/plain-1.0.jar", &plain_lib, true),
+        // Compressed: a Spring Boot loader can't use it, and neither can a range read.
+        ("BOOT-INF/lib/squashed-1.0.jar", &lib, false),
+        (
+            "BOOT-INF/lib/broken-1.0.jar",
+            b"not a zip at all, but long enough to have a tail",
+            true,
+        ),
+    ]);
+    let repo = MockServer::start().await;
+    publish(&repo, JAR, jar, true, Duration::ZERO).await;
+    let server = start(Some(&repo), |_| {}).await;
+    let coords = rusty_springboard::purl::MavenCoordinates::parse(PURL).unwrap();
+    let release = server.resolver.release(&coords).await.unwrap().unwrap();
+    let mut paths: Vec<&str> = release.components[0].sboms.iter().map(|s| s.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "BOOT-INF/lib/lib-2.0.0.jar!/META-INF/sbom/bom.cdx.json",
+            "META-INF/sbom/application.cdx.json"
+        ]
+    );
+    let nested = release.components[0]
+        .sboms
+        .iter()
+        .find(|s| s.path.starts_with("BOOT-INF"))
+        .unwrap();
+    assert_eq!(nested.valid, Some(true));
+    // Downloadable like any other.
+    let bytes = reqwest::get(format!("{}/artifact/{}/latest/download", server.base(), nested.uuid))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), lib_sbom.as_slice());
 }
