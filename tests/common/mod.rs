@@ -4,7 +4,6 @@
 
 use std::future::Future;
 use std::io::{Cursor, Write};
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -242,6 +241,7 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         server_root_url: root.clone(),
         maven_repository_url: maven.map(|m| Url::parse(&format!("{}/maven2/", m.uri())).unwrap()),
         resolve_wait: Duration::from_secs(5),
+        usage_flush: Duration::from_millis(100),
         // Never the real keyserver: a test that needs one serves its own.
         keyserver_url: Url::parse("http://127.0.0.1:9/").unwrap(),
         // Tests that scan point this at a stand-in.
@@ -261,10 +261,7 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         resolver.store().clone(),
         Duration::from_millis(100),
     ));
-    let state = AppState {
-        resolver: resolver.clone(),
-        settings: Arc::new(settings),
-    };
+    let state = AppState::new(resolver.clone(), settings);
     tokio::spawn(app::serve(listener, app::router(state)));
     TestServer {
         root,

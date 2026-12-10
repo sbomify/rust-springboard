@@ -853,6 +853,14 @@ async fn static_asset(Path(path): Path<String>) -> Response {
         "img/logo.svg" => (include_bytes!("../assets/static/img/logo.svg"), "image/svg+xml"),
         "img/favicon-32x32.png" => (include_bytes!("../assets/static/img/favicon-32x32.png"), "image/png"),
         "img/apple-touch-icon.png" => (include_bytes!("../assets/static/img/apple-touch-icon.png"), "image/png"),
+        "vendor/chart.umd.min.js" => (
+            include_bytes!("../assets/static/vendor/chart.umd.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "vendor/chartjs-adapter-date-fns.bundle.min.js" => (
+            include_bytes!("../assets/static/vendor/chartjs-adapter-date-fns.bundle.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
         "js/page-tools.js" => (
             include_bytes!("../assets/static/js/page-tools.js"),
             "text/javascript; charset=utf-8",
