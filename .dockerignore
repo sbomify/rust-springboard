@@ -1,0 +1,7 @@
+# Only what the build needs: Cargo.toml, Cargo.lock, src/, assets/, schemas/.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!assets/
+!schemas/

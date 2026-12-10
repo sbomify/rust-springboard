@@ -4,7 +4,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 
 ## From pypi-tea
 
-- **Deployment files** (systemd units, setup script), and a container image.
 - **A TEA conformance suite** run against the server: libtea-rs's `libtea conformance` reports on the client, it does not check a server.
 
 ## Other
@@ -20,4 +19,5 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 - **Signatures beyond the main jar and POM**: classifier jars are checked the same way (they are their own components), but `-sources` / `-javadoc` jars and `.module` files aren't. Signing keys aren't matched against any list of trusted keys per groupId.
 - **Vulnerability findings in TEA responses.** They are served on the non-TEA `/vulnerabilities` endpoint (and will be on the pages); TEA 1.0.0 has no field for them. A Windows stand-in for osv-scanner in the tests (they run on Unix only).
 - **Pages for non-Maven products.** Pages are addressed by Maven coordinates; an actuator target whose product PURL isn't `pkg:maven/...` is served over TEA only.
+- **A reproducible image.** The container image is built with `docker build` from digest-pinned base images, not byte-for-byte reproducibly as libtea-rs's is (that needs a static musl binary, which DuckDB's C++ makes awkward). It is attested (provenance and SBOM) instead. Release binaries (tarballs) aren't published either; `deploy/setup.sh` builds from source or takes a binary.
 - **Refreshing actuator targets through the queue.** Actuator polls run on their own timer, sharing only the upstream concurrency limit with jobs.

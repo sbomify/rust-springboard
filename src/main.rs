@@ -36,6 +36,9 @@ enum Command {
     /// (SPRINGBOARD_ADMIN_BIND).
     #[command(subcommand)]
     Queue(QueueCommand),
+    /// Check that the server on SPRINGBOARD_BIND answers /healthz (for container health checks,
+    /// where there is no shell or curl). Exits 0 if it does.
+    Health,
 }
 
 #[derive(Subcommand)]
@@ -79,73 +82,16 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
     if let Command::Queue(queue) = command {
         return queue_command(queue, &settings).await;
     }
+    if let Command::Health = command {
+        return health(&settings).await;
+    }
     let resolver = build(&settings)?;
     let targets = match &settings.actuator_targets {
         Some(path) => config::load_targets(path).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     match command {
-        Command::Serve => {
-            use rusty_springboard::errors::component;
-            resolver.spawn_worker().await.map_err(|e| e.to_string())?;
-            resolver.start_analytics(&settings).await.map_err(|e| e.to_string())?;
-            if resolver.analytics().is_some() {
-                tracing::info!(host = %settings.posthog_host, "sending analytics to PostHog");
-            }
-            tokio::spawn(component(
-                "pages",
-                rusty_springboard::pages::maintain_forever(
-                    resolver.store().clone(),
-                    std::time::Duration::from_secs(15),
-                ),
-            ));
-            if settings.osv_scanner_path.is_some() {
-                tokio::spawn(component(
-                    "osv",
-                    resolver.clone().scan_forever(settings.osv_scan_interval),
-                ));
-            }
-            if settings.signature_verification {
-                tokio::spawn(component("keys", resolver.clone().recheck_keys_forever()));
-            }
-            if settings.refresh_interval.is_zero() {
-                tracing::info!("scheduled refresh is off");
-            } else {
-                tokio::spawn(component(
-                    "refresh",
-                    resolver.clone().refresh_forever(settings.refresh_interval),
-                ));
-            }
-            if let Some(addr) = settings.admin_bind {
-                let admin = tokio::net::TcpListener::bind(addr)
-                    .await
-                    .map_err(|e| format!("bind admin API {addr}: {e}"))?;
-                tracing::info!(%addr, "serving the admin API");
-                let router = rusty_springboard::admin::router(resolver.clone());
-                tokio::spawn(component("admin", async move {
-                    if let Err(e) = rusty_springboard::admin::serve(admin, router).await {
-                        tracing::error!(error = %e, "admin API stopped");
-                    }
-                }));
-            }
-            if !targets.is_empty() {
-                tracing::info!(targets = targets.len(), "polling actuator targets");
-                tokio::spawn(component(
-                    "actuator",
-                    resolver
-                        .clone()
-                        .poll_targets_forever(targets, settings.actuator_poll_interval),
-                ));
-            }
-            let listener = tokio::net::TcpListener::bind(settings.bind)
-                .await
-                .map_err(|e| format!("bind {}: {e}", settings.bind))?;
-            tracing::info!(addr = %settings.bind, root = %settings.server_root_url, "serving TEA");
-            let state = AppState::new(resolver, settings);
-            app::serve(listener, app::router(state))
-                .await
-                .map_err(|e| e.to_string())
-        }
+        Command::Serve => serve(resolver, settings, targets).await,
         Command::Lookup { purl } => {
             let coords = MavenCoordinates::parse(&purl).map_err(|e| e.to_string())?;
             resolver.spawn_worker().await.map_err(|e| e.to_string())?;
@@ -172,7 +118,98 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
                 Err(format!("{failed} target(s) failed"))
             }
         }
-        Command::Queue(_) => unreachable!("handled above"),
+        Command::Queue(_) | Command::Health => unreachable!("handled above"),
+    }
+}
+
+/// `rusty-springboard serve`: the API, and every background task, in this one process.
+async fn serve(
+    resolver: Resolver,
+    settings: Settings,
+    targets: Vec<rusty_springboard::config::ActuatorTarget>,
+) -> Result<(), String> {
+    use rusty_springboard::errors::component;
+    resolver.spawn_worker().await.map_err(|e| e.to_string())?;
+    resolver.start_analytics(&settings).await.map_err(|e| e.to_string())?;
+    if resolver.analytics().is_some() {
+        tracing::info!(host = %settings.posthog_host, "sending analytics to PostHog");
+    }
+    tokio::spawn(component(
+        "pages",
+        rusty_springboard::pages::maintain_forever(resolver.store().clone(), std::time::Duration::from_secs(15)),
+    ));
+    if settings.osv_scanner_path.is_some() {
+        tokio::spawn(component(
+            "osv",
+            resolver.clone().scan_forever(settings.osv_scan_interval),
+        ));
+    }
+    if settings.signature_verification {
+        tokio::spawn(component("keys", resolver.clone().recheck_keys_forever()));
+    }
+    if settings.refresh_interval.is_zero() {
+        tracing::info!("scheduled refresh is off");
+    } else {
+        tokio::spawn(component(
+            "refresh",
+            resolver.clone().refresh_forever(settings.refresh_interval),
+        ));
+    }
+    if let Some(addr) = settings.admin_bind {
+        let admin = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind admin API {addr}: {e}"))?;
+        tracing::info!(%addr, "serving the admin API");
+        let router = rusty_springboard::admin::router(resolver.clone());
+        tokio::spawn(component("admin", async move {
+            if let Err(e) = rusty_springboard::admin::serve(admin, router).await {
+                tracing::error!(error = %e, "admin API stopped");
+            }
+        }));
+    }
+    if !targets.is_empty() {
+        tracing::info!(targets = targets.len(), "polling actuator targets");
+        tokio::spawn(component(
+            "actuator",
+            resolver
+                .clone()
+                .poll_targets_forever(targets, settings.actuator_poll_interval),
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind(settings.bind)
+        .await
+        .map_err(|e| format!("bind {}: {e}", settings.bind))?;
+    tracing::info!(addr = %settings.bind, root = %settings.server_root_url, "serving TEA");
+    let state = AppState::new(resolver, settings);
+    app::serve(listener, app::router(state))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// GET /healthz on the bind address (a wildcard address means this host).
+async fn health(settings: &Settings) -> Result<(), String> {
+    let mut addr = settings.bind;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let url = format!("http://{addr}/healthz");
+    let resp = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("{url}: HTTP {}", resp.status()))
     }
 }
 

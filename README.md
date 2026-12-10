@@ -360,6 +360,74 @@ let release = service.get_product_release(found[0].product_release).await?;
 
 All UUIDs are deterministic (UUID v5 with a fixed namespace), so they're stable across requests, restarts and rebuilt databases.
 
+## Deployment
+
+rusty-springboard is one process. DuckDB allows one writing process, so the work queue, scheduled refresh, vulnerability scans, key re-checks and page upkeep all run inside it. There are no separate worker or timer units to run, unlike pypi-tea.
+
+### systemd
+
+```bash
+sudo ./deploy/setup.sh            # build from this checkout, install, enable the service
+sudo ./deploy/setup.sh ./rusty-springboard   # or install a binary you already have
+sudoedit /etc/rusty-springboard/env           # SPRINGBOARD_SERVER_ROOT_URL=https://tea.example.com, ...
+sudo systemctl restart rusty-springboard
+rusty-springboard health                      # exits 0 when /healthz answers
+```
+
+`deploy/rusty-springboard.service` runs the server as a transient user (`DynamicUser`), with its state in `/var/lib/rusty-springboard` (`StateDirectory`). It listens on `127.0.0.1:8000`, with the admin API on `127.0.0.1:8001`, and is hardened: `ProtectSystem=strict`, `NoNewPrivileges`, no capabilities, a system-call filter and more. `systemd-analyze security` rates it 1.4 ("OK").
+
+Vulnerability scans use `/usr/local/bin/osv-scanner` if it is there. `sudo rusty-springboard queue status` works on the host, through the admin API.
+
+### Container image
+
+```bash
+docker run -d --name springboard -p 8000:8000 -v springboard:/data   -e SPRINGBOARD_SERVER_ROOT_URL=https://tea.example.com ghcr.io/sbomify/rusty-springboard:VERSION
+docker exec springboard rusty-springboard queue status
+```
+
+- **What's in it.** The image is distroless (glibc, `libstdc++`, CA certificates, no shell) and runs as user `65532`. State lives in the `/data` volume.
+- **Health and scanning.** A `HEALTHCHECK` runs `rusty-springboard health`. Vulnerability scanning is off in the image; mount `osv-scanner` and set `SPRINGBOARD_OSV_SCANNER_PATH` to turn it on.
+- **How it's built.** `.github/workflows/image.yml` builds it from base images pinned by digest, using only first-party actions. It runs for every published final release (tag `vX.Y.Z` equal to `Cargo.toml`'s version, CalVer `YY.MM.PATCH` as in libtea-rs). It smoke-tests the image, pushes one tag (tags are never moved), and attests both its build provenance and a CycloneDX SBOM of the crate. Pull requests that change the image build and smoke-test it, without pushing.
+
+Check an image before running it:
+
+```bash
+gh attestation verify oci://ghcr.io/sbomify/rusty-springboard:VERSION --repo sbomify/rusty-springboard \
+  --signer-workflow sbomify/rusty-springboard/.github/workflows/image.yml
+```
+
+### Backups
+
+Back up `springboard.duckdb` and `sboms/` **together**. The database names SBOM files by their SHA-256, so a database restored without its files (or with older ones) points at content that isn't there.
+
+Two ways to take a consistent copy:
+
+- **Stop the service and copy.** Stop it (`systemctl stop rusty-springboard`, or `docker stop`), copy the directory, and start it again. Work that was in flight resumes at the next start.
+- **Snapshot the filesystem.** Snapshot the volume (LVM, ZFS, a cloud disk) with the server running, then copy from the snapshot.
+
+The files are written once and never changed, so an incremental copy of `sboms/` is cheap.
+
+### Reverse proxy
+
+Put the server behind a proxy that terminates TLS, and set `SPRINGBOARD_SERVER_ROOT_URL` to the public URL:
+
+- **Client address.** Pass the client's address in `X-Forwarded-For`. It is only ever hashed into the anonymous analytics id.
+- **Caching.** Responses carry `Cache-Control` (pages, sitemaps, downloads with `ETag`), so a caching proxy or CDN can serve most traffic.
+- **Admin API.** It stays on loopback and must never be proxied.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_read_timeout 60s;
+}
+```
+
+### Health check
+
+`GET /healthz` answers `200 ok` when the database answers, and `rusty-springboard health` checks it from the same host or container. A load balancer can use it.
+
 ## Development
 
 ```bash
