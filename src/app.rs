@@ -38,12 +38,39 @@ pub struct AppState {
     pub resolver: Resolver,
     /// Settings.
     pub settings: Arc<Settings>,
+    /// Usage counted in memory, flushed to the store periodically.
+    pub usage: Arc<crate::stats::Usage>,
+    /// Cached `/stats` responses.
+    pub stats_cache: Arc<crate::stats::Cache>,
+}
+
+impl AppState {
+    /// The state of a server over `resolver`. Starts flushing usage counters every
+    /// `settings.usage_flush`; call it inside the Tokio runtime.
+    #[must_use]
+    pub fn new(resolver: Resolver, settings: Settings) -> Self {
+        let usage = Arc::new(crate::stats::Usage::default());
+        tokio::spawn(
+            usage
+                .clone()
+                .flush_forever(resolver.store().clone(), settings.usage_flush),
+        );
+        Self {
+            stats_cache: Arc::new(crate::stats::Cache::new(settings.stats_cache)),
+            resolver,
+            settings: Arc::new(settings),
+            usage,
+        }
+    }
 }
 
 /// The full router.
 pub fn router(state: AppState) -> Router {
     let timeout = state.settings.request_timeout;
-    let api = api_routes();
+    let api = api_routes().route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::stats::count_endpoint,
+    ));
     Router::new()
         .route("/.well-known/tea", get(well_known))
         .route("/healthz", get(healthz))
@@ -52,6 +79,7 @@ pub fn router(state: AppState) -> Router {
         .nest(&format!("/v{TEA_VERSION}"), api.clone())
         .merge(api)
         .merge(crate::pages::routes())
+        .merge(crate::stats::routes())
         .with_state(state)
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -334,6 +362,20 @@ const RELEASE_SORT_FIELDS: &[&str] = &["createdDate", "releaseDate", "version"];
 /// The release a versioned PURL names, and the components it selects: the one archive a `classifier`
 /// or `type` qualifier names, otherwise all of them. `None` when there is no such release.
 async fn resolve_purl(state: &AppState, value: &str) -> ApiResult<Option<(ReleaseRecord, Vec<ComponentRecord>)>> {
+    let found = resolve_purl_uncounted(state, value).await?;
+    state.usage.query(
+        value,
+        found
+            .as_ref()
+            .map(|(_, components)| components.iter().any(|c| !c.sboms.is_empty())),
+    );
+    Ok(found)
+}
+
+async fn resolve_purl_uncounted(
+    state: &AppState,
+    value: &str,
+) -> ApiResult<Option<(ReleaseRecord, Vec<ComponentRecord>)>> {
     match MavenCoordinates::parse(value) {
         Ok(coords) => {
             let Some(release) = state.resolver.release(&coords).await? else {

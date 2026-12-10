@@ -84,6 +84,10 @@ pub struct Settings {
     pub osv_rescan_interval: Duration,
     /// How often the server looks for SBOMs due a scan.
     pub osv_scan_interval: Duration,
+    /// How long `/stats` responses are cached.
+    pub stats_cache: Duration,
+    /// How often usage counters are written from memory to the database.
+    pub usage_flush: Duration,
 }
 
 impl Default for Settings {
@@ -114,6 +118,8 @@ impl Default for Settings {
             osv_sbom_timeout: Duration::from_secs(60),
             osv_rescan_interval: Duration::from_secs(86_400),
             osv_scan_interval: Duration::from_secs(3600),
+            stats_cache: Duration::from_secs(60),
+            usage_flush: Duration::from_secs(10),
         }
     }
 }
@@ -173,6 +179,8 @@ impl Settings {
         secs("OSV_SBOM_TIMEOUT_SECONDS", &mut s.osv_sbom_timeout)?;
         secs("OSV_RESCAN_SECONDS", &mut s.osv_rescan_interval)?;
         secs("OSV_SCAN_INTERVAL_SECONDS", &mut s.osv_scan_interval)?;
+        secs("STATS_CACHE_SECONDS", &mut s.stats_cache)?;
+        secs("USAGE_FLUSH_SECONDS", &mut s.usage_flush)?;
         if let Some((_, v)) = get("OSV_SCANNER_PATH") {
             s.osv_scanner_path = (!v.trim().is_empty()).then(|| PathBuf::from(v));
         }

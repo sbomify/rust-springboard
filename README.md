@@ -162,6 +162,8 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_OSV_SBOM_TIMEOUT_SECONDS` | `60` | Longest one run over a single SBOM may take, when a failed batch is retried one at a time |
 | `SPRINGBOARD_OSV_RESCAN_SECONDS` | `86400` | How long a scan holds before the SBOM is scanned again |
 | `SPRINGBOARD_OSV_SCAN_INTERVAL_SECONDS` | `3600` | How often the server looks for SBOMs due a scan |
+| `SPRINGBOARD_STATS_CACHE_SECONDS` | `60` | How long `/stats` responses are cached |
+| `SPRINGBOARD_USAGE_FLUSH_SECONDS` | `10` | How often usage counters are written from memory to the database |
 | `SPRINGBOARD_ADMIN_BIND` | `127.0.0.1:8001` | Listen address of the admin API used by `rusty-springboard queue`; must be loopback; empty turns it off |
 
 Logging follows `RUST_LOG` (default `info`).
@@ -226,7 +228,7 @@ Every release with an SBOM has a public page, server-rendered from the database 
 
 | Path | Page |
 |---|---|
-| `/` | Home: coverage and how to query (`/index.md`) |
+| `/` | The stats dashboard ([Statistics](#statistics)); `/index.md` is its Markdown summary |
 | `/packages` | Releases with SBOMs, 50 per page, `?format=CycloneDX` or `?format=SPDX`, `?page=N` (`/packages.md`) |
 | `/package/<groupId>/<artifactId>/<version>` | One release: each jar's SBOMs with format, schema validation and download link, its signature check, and the known vulnerabilities across its SBOMs (`.md` and `.json` twins) |
 | `/llms.txt` | How agents should read the site |
@@ -240,6 +242,21 @@ The groupId keeps its dots: `/package/org.example/orders/2.1.0`. Adding `.md` or
   - A page keeps the shard it was first put in, and new pages fill the last shard, so a catalog change rewrites one shard.
   - A page's `lastmod` moves only when what it shows changes, tracked by a digest of its components (SBOMs, validation, signatures) and its vulnerability scans.
   - Responses are gzipped when the client accepts it.
+
+## Statistics
+
+The home page `/` is a live dashboard. It shows coverage, SBOM formats, schema validation, encodings, jar signatures, releases explored per day, and usage. It draws with Chart.js, served from `/static/vendor/` rather than a CDN (`assets/static/vendor/README.md` gives the versions and licences). Its data is plain JSON:
+
+| Endpoint | Contents |
+|---|---|
+| `GET /stats` | Releases and jars explored and with SBOMs, SBOM formats, validation (valid / invalid / unchecked), encodings, signature statuses |
+| `GET /stats/timeseries` | The last 30 days: releases explored and with SBOMs, and SBOM formats, per day |
+| `GET /stats/usage` | Lookups by PURL (total, top 20, by `classifier` / `type` qualifier, per day, the last 100), hits per TEA endpoint |
+| `GET /stats/invalid-sboms` | Stored SBOMs that fail their schema, with the first error |
+
+- **O(1).** Catalog totals are running counters, updated in the same transaction as each stored release or signature result. So `/stats` costs the same however large the catalog is.
+- **Usage.** Usage is counted in memory and written in one transaction every `SPRINGBOARD_USAGE_FLUSH_SECONDS`, so counting never waits for the database writer. A failed write is retried at the next flush.
+- **Caching.** Responses are cached for `SPRINGBOARD_STATS_CACHE_SECONDS`.
 
 ## TEA endpoints
 

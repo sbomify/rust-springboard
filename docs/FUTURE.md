@@ -4,7 +4,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 
 ## From pypi-tea
 
-- **Statistics** (`/stats`, dashboard) and usage counters.
 - **Analytics** (PostHog) and **error tracking** (Sentry).
 - **Deployment files** (systemd units, setup script), and a container image.
 - **A TEA conformance suite** run against the server: libtea-rs's `libtea conformance` reports on the client, it does not check a server.

@@ -45,6 +45,7 @@ sbom_format.rs Content-based format detection                                (py
 osv.rs         osv-scanner v2 subprocess: batch then one-by-one, streamed report -> findings by SBOM digest (py: scan.py, services/osv.py)
 signatures.rs  OpenPGP (.asc) verification of jars and POMs: VKS keyserver, key checks, streamed verify (py: services/attestation.py)
 pages.rs       Public pages: minijinja templates in assets/templates, twins (.md/.json), listing, sitemap, robots, llms.txt, static (py: routes/pages.py, routes/seo.py)
+stats.rs       /stats endpoints, in-memory usage buffer (flushed periodically), response cache (py: routes/stats.py, usage.py)
 validate.rs    Streaming JSON Schema validation against the vendored schemas/ (py: validate_sbom)
 purl.rs        Maven PURL parsing; coordinates restricted to path-safe characters
 uuids.rs       Deterministic UUID v5                                         (py: services/uuids.py)
@@ -61,6 +62,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - Signature checks download whole jars: only ever as a `JobKind::Signature` job at `PRIORITY_SIGNATURE`, never on the lookup path, streamed (`signatures::verify_download`), capped at `max_archive_bytes`. `verified` means "signed by that key", never "by the project": keep the docs honest about it.
 - Vulnerability scans run in-process (`Resolver::scan_vulnerabilities`, scheduled or via `POST /osv/scan`), one at a time; SBOMs reach osv-scanner as scratch files exported with `osv::export_blob` (streamed, verified), and its report is parsed one package entry at a time. Nothing is recorded for a batch when the scanner is unavailable.
 - Pages read the store only. Listing pages are range reads of the materialised `listing` table; `pages::maintain_forever` rebuilds it, and updates `sitemap`, when `Store::changes` moves (bump it, via `Store::changed`, in any write that changes what a page shows). Sitemap shards are stable: never reassign a page's shard.
+- Stats counters (`counters`, `daily_counters`) change only inside the transaction that changes the catalog: take `contribution()` of the release before the write and after it, and `apply_counts` the difference. `tests/stats.rs` checks incremental against `rebuild_counters`.
 - Never put SBOM content in the database, and never read a whole SBOM into memory (no `read_to_end`, `Vec<u8>` of content, `serde_json::Value` of a document). Stream through `AsyncBlobWriter` / `StagedBlob::reader` / `VerifiedReader`. `Store::save_component` moves staged blobs into place under the database lock, before the commit, and `sboms` stores only the digest.
 - DuckDB: `BIGINT` (not `INTEGER`, which is 32-bit), sequences for `pos`, `$n` parameters.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.

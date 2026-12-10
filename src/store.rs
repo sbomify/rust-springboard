@@ -10,6 +10,8 @@
 //! | `entities` | Every TEA UUID served, and what it names |
 //! | `missing` | Archives the repository doesn't have, and when that was last checked |
 //! | `jobs` | The work queue (see [`crate::jobs`]): one row per key, with priority, lease and retry state |
+//! | `counters`, `daily_counters` | Running totals behind `/stats`, kept in each save's transaction |
+//! | `usage_counts`, `usage_daily`, `usage_recent` | Query and endpoint usage, flushed from memory |
 //! | `meta` | Small server state, such as when the last scheduled refresh ran |
 //! | `pgp_keys` | Signing keys fetched from the keyserver, by the issuer they were looked up by (or that it has none) |
 //! | `osv_scans` | The latest osv-scanner result per SBOM, by its SHA-256: when, which scanner, an error, and the findings (gzip JSON) |
@@ -155,6 +157,37 @@ CREATE TABLE IF NOT EXISTS sitemap (
     lastmod BIGINT NOT NULL,
     PRIMARY KEY (product_purl, version)
 );
+-- Running totals behind /stats, kept in the same transaction as each stored release, so stats cost
+-- O(1) however large the catalog. Daily counters back the 30-day timeseries (by first_seen day).
+CREATE TABLE IF NOT EXISTS counters (
+    kind VARCHAR NOT NULL,
+    key VARCHAR NOT NULL,
+    n BIGINT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS daily_counters (
+    day BIGINT NOT NULL,
+    kind VARCHAR NOT NULL,
+    key VARCHAR NOT NULL,
+    n BIGINT NOT NULL,
+    PRIMARY KEY (day, kind, key)
+);
+-- Usage, flushed from memory every few seconds (crate::stats::Usage).
+CREATE TABLE IF NOT EXISTS usage_counts (
+    kind VARCHAR NOT NULL,
+    key VARCHAR NOT NULL,
+    count BIGINT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day BIGINT PRIMARY KEY,
+    queries BIGINT NOT NULL
+);
+CREATE SEQUENCE IF NOT EXISTS usage_recent_id START 1;
+CREATE TABLE IF NOT EXISTS usage_recent (
+    id BIGINT PRIMARY KEY DEFAULT nextval('usage_recent_id'),
+    entry VARCHAR NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
@@ -294,6 +327,100 @@ fn known(c: &Connection, key: &str, missing_since: Seconds) -> Result<bool> {
     )
 }
 
+/// One day, in seconds.
+pub const DAY: Seconds = 86_400;
+
+/// Totals by `(kind, key)` and daily counts by `(day, kind, key)`.
+type Totals = HashMap<(String, String), i64>;
+type Daily = HashMap<(Seconds, String, String), i64>;
+
+/// What one release adds to `counters` and `daily_counters`: index reads only.
+fn contribution(c: &Connection, product_purl: &str, version: &str) -> Result<(Totals, Daily)> {
+    let mut totals = Totals::new();
+    let mut daily = Daily::new();
+    let row: Option<(i64, Seconds)> = c
+        .prepare_cached("SELECT pos, first_seen FROM releases WHERE product_purl = $1 AND version = $2")?
+        .query_row(params![product_purl, version], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((pos, first_seen)) = row else {
+        return Ok((totals, daily));
+    };
+    let day = first_seen.div_euclid(DAY) * DAY;
+    let records: Vec<String> = c
+        .prepare_cached("SELECT record FROM components WHERE release_pos = $1")?
+        .query_map(params![pos], |r| r.get(0))?
+        .collect::<duckdb::Result<_>>()?;
+    let mut add = |kind: &str, key: &str| *totals.entry((kind.to_owned(), key.to_owned())).or_default() += 1;
+    let mut has_sbom = false;
+    let mut day_formats: Vec<String> = Vec::new();
+    for json in records {
+        let component = decode_record(&json)?;
+        add(
+            "components",
+            if component.sboms.is_empty() {
+                "without_sbom"
+            } else {
+                "with_sbom"
+            },
+        );
+        if let Some(sig) = &component.signature {
+            add("signature", sig.jar.name());
+        }
+        for s in &component.sboms {
+            has_sbom = true;
+            add("sbom_format", &s.format);
+            add(
+                "sbom_validation",
+                match s.valid {
+                    Some(true) => "valid",
+                    Some(false) => "invalid",
+                    None => "unchecked",
+                },
+            );
+            add("sbom_encoding", &s.media_type);
+            day_formats.push(s.format.clone());
+        }
+    }
+    add("releases", "total");
+    if has_sbom {
+        add("releases", "with_sbom");
+    }
+    *daily.entry((day, "explored".into(), String::new())).or_default() += 1;
+    if has_sbom {
+        *daily.entry((day, "with_sbom".into(), String::new())).or_default() += 1;
+    }
+    for f in day_formats {
+        *daily.entry((day, "format".into(), f)).or_default() += 1;
+    }
+    Ok((totals, daily))
+}
+
+/// Add `new - old` to the counters.
+fn apply_counts(c: &Connection, old: (Totals, Daily), new: (Totals, Daily)) -> Result<()> {
+    let (mut totals, mut daily) = new;
+    for (k, n) in old.0 {
+        *totals.entry(k).or_default() -= n;
+    }
+    for (k, n) in old.1 {
+        *daily.entry(k).or_default() -= n;
+    }
+    let mut t = c.prepare_cached(
+        "INSERT INTO counters (kind, key, n) VALUES ($1, $2, $3)
+         ON CONFLICT (kind, key) DO UPDATE SET n = counters.n + excluded.n",
+    )?;
+    for ((kind, key), n) in totals.into_iter().filter(|(_, n)| *n != 0) {
+        t.execute(params![kind, key, n])?;
+    }
+    let mut d = c.prepare_cached(
+        "INSERT INTO daily_counters (day, kind, key, n) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (day, kind, key) DO UPDATE SET n = daily_counters.n + excluded.n",
+    )?;
+    for ((day, kind, key), n) in daily.into_iter().filter(|(_, n)| *n != 0) {
+        d.execute(params![day, kind, key, n])?;
+    }
+    Ok(())
+}
+
 fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
@@ -367,6 +494,7 @@ impl Store {
         let blob_store = &self.blobs;
         self.with(|c| {
             let tx = c.transaction()?;
+            let before = contribution(&tx, product_purl, version)?;
             tx.execute(
                 "INSERT INTO products (purl, name, uuid) VALUES ($1, $2, $3) ON CONFLICT (purl) DO NOTHING",
                 params![product_purl, product_name, product_uuid.to_string()],
@@ -465,6 +593,8 @@ impl Store {
                 }
             }
             tx.execute("DELETE FROM missing WHERE key = $1", params![component.key])?;
+            let after = contribution(&tx, product_purl, version)?;
+            apply_counts(&tx, before, after)?;
             tx.commit()?;
             remove_unreferenced(c, blob_store, old_blobs);
             self.changed();
@@ -896,10 +1026,26 @@ impl Store {
             let Some(stored) = stored else {
                 return Ok(false);
             };
+            let release: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT r.product_purl, r.version FROM components c JOIN releases r ON r.pos = c.release_pos
+                     WHERE c.key = $1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let before = match &release {
+                Some((p, v)) => contribution(&tx, p, v)?,
+                None => Default::default(),
+            };
             let mut component = decode_record(&stored)?;
             component.signature = Some(record.clone());
             let json = serde_json::to_string(&component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute("UPDATE components SET record = $1 WHERE key = $2", params![json, key])?;
+            if let Some((p, v)) = &release {
+                let after = contribution(&tx, p, v)?;
+                apply_counts(&tx, before, after)?;
+            }
             tx.execute("DELETE FROM component_signers WHERE component_key = $1", params![key])?;
             self.changed();
             if let Some((lookup, fingerprint)) = signer {
@@ -1239,6 +1385,133 @@ impl Store {
     /// Whether a job with this key is queued.
     pub fn is_queued(&self, key: &str) -> Result<bool> {
         self.with(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
+    }
+
+    // --- stats (see crate::stats) ---
+
+    /// Every non-zero running total: `(kind, key, n)`.
+    pub fn counters(&self) -> Result<Vec<(String, String, i64)>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT kind, key, n FROM counters WHERE n <> 0 ORDER BY kind, key")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// Daily counts from `since` on: `(day, kind, key, n)`.
+    pub fn daily_counters(&self, since: Seconds) -> Result<Vec<(Seconds, String, String, i64)>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT day, kind, key, n FROM daily_counters WHERE day >= $1 AND n <> 0 ORDER BY day, kind, key",
+            )?
+            .query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// Recompute every counter from the catalog, in one transaction. O(catalog): for repairs and tests;
+    /// in normal operation the counters are kept up to date by each save.
+    pub fn rebuild_counters(&self) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM counters", [])?;
+            tx.execute("DELETE FROM daily_counters", [])?;
+            let releases: Vec<(String, String)> = tx
+                .prepare("SELECT product_purl, version FROM releases ORDER BY pos")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<duckdb::Result<_>>()?;
+            for (p, v) in releases {
+                let new = contribution(&tx, &p, &v)?;
+                apply_counts(&tx, Default::default(), new)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Add buffered usage, in one transaction: counts by `(kind, key)`, queries by day, and recent
+    /// queries (JSON), of which the newest `keep_recent` are kept.
+    pub fn add_usage(
+        &self,
+        counts: &[((String, String), i64)],
+        daily: &[(Seconds, i64)],
+        recent: &[String],
+        keep_recent: usize,
+    ) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut add = tx.prepare(
+                    "INSERT INTO usage_counts (kind, key, count) VALUES ($1, $2, $3)
+                     ON CONFLICT (kind, key) DO UPDATE SET count = usage_counts.count + excluded.count",
+                )?;
+                for ((kind, key), n) in counts {
+                    add.execute(params![kind, key, n])?;
+                }
+                let mut day = tx.prepare(
+                    "INSERT INTO usage_daily (day, queries) VALUES ($1, $2)
+                     ON CONFLICT (day) DO UPDATE SET queries = usage_daily.queries + excluded.queries",
+                )?;
+                for (d, n) in daily {
+                    day.execute(params![d, n])?;
+                }
+                let mut entry = tx.prepare("INSERT INTO usage_recent (entry) VALUES ($1)")?;
+                for e in recent {
+                    entry.execute(params![e])?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM usage_recent WHERE id <= (SELECT coalesce(max(id), 0) FROM usage_recent) - $1",
+                params![sql_limit(keep_recent)],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The `limit` largest usage counts of `kind`: `(key, count)`.
+    pub fn usage_top(&self, kind: &str, limit: usize) -> Result<Vec<(String, i64)>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT key, count FROM usage_counts WHERE kind = $1 ORDER BY count DESC, key LIMIT $2",
+            )?
+            .query_map(params![kind, sql_limit(limit)], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// The sum of the usage counts of `kind`.
+    pub fn usage_total(&self, kind: &str) -> Result<i64> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT coalesce(sum(count), 0) FROM usage_counts WHERE kind = $1")?
+                    .query_row(params![kind], |r| r.get(0))?,
+            )
+        })
+    }
+
+    /// Queries per day from `since` on.
+    pub fn usage_daily(&self, since: Seconds) -> Result<Vec<(Seconds, i64)>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT day, queries FROM usage_daily WHERE day >= $1 ORDER BY day")?
+                    .query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// The newest recent queries (JSON), newest first.
+    pub fn usage_recent(&self, limit: usize) -> Result<Vec<String>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT entry FROM usage_recent ORDER BY id DESC LIMIT $1")?
+                    .query_map(params![sql_limit(limit)], |r| r.get(0))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
     }
 
     /// A value from `meta`.

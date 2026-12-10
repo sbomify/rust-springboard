@@ -1,7 +1,6 @@
 //! `rusty-springboard`: serve TEA for Spring Boot SBOMs, or resolve one PURL from the command line.
 
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use rusty_springboard::app::{self, AppState};
@@ -127,10 +126,7 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
                 .await
                 .map_err(|e| format!("bind {}: {e}", settings.bind))?;
             tracing::info!(addr = %settings.bind, root = %settings.server_root_url, "serving TEA");
-            let state = AppState {
-                resolver,
-                settings: Arc::new(settings),
-            };
+            let state = AppState::new(resolver, settings);
             app::serve(listener, app::router(state))
                 .await
                 .map_err(|e| e.to_string())
