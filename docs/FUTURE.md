@@ -4,7 +4,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 
 ## From pypi-tea
 
-- **A TEA conformance suite** run against the server: libtea-rs's `libtea conformance` reports on the client, it does not check a server.
 
 ## Other
 
