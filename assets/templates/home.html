@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+
+{% block title %}SBOMs for Spring Boot applications — rusty-springboard{% endblock %}
+
+{% block meta %}
+  <meta name="description" content="SBOMs embedded in Spring Boot jars (META-INF/sbom/), validated and served over the Transparency Exchange API. {{ releases | thousands }} releases indexed.">
+  <link rel="canonical" href="{{ server_root_url }}/">
+{% endblock %}
+
+{% block content %}
+  <div class="wrap">
+    <header class="page-head">
+      <span class="eyebrow-chip">Transparency Exchange API</span>
+      <h1>SBOMs for Spring Boot applications</h1>
+      <p class="lede">Since Spring Boot 3.3, builds with the CycloneDX plugin embed the application's SBOM in its jar. This server finds them in Maven repositories and running applications, validates them, checks the jar's signature and scans for known vulnerabilities, and serves them over TEA.</p>
+      {% include "_page_tools.html" %}
+    </header>
+
+    <section class="section card card-body">
+      <dl class="meta-grid">
+        <div><dt>Releases with an SBOM</dt><dd>{{ releases | thousands }}</dd></div>
+        <div><dt>With CycloneDX</dt><dd>{{ cyclonedx | thousands }}</dd></div>
+        <div><dt>With SPDX</dt><dd>{{ spdx | thousands }}</dd></div>
+      </dl>
+      <p><a class="btn btn-navy" href="/packages">Browse packages</a></p>
+    </section>
+
+    <section class="section card card-body" aria-labelledby="tea-heading">
+      <h2 id="tea-heading">Query with TEA</h2>
+      <div class="code">
+        <pre><code>pip install 'libtea[cli]'
+tea-cli search-releases --id-type PURL --id-value 'pkg:maven/&lt;groupId&gt;/&lt;artifactId&gt;@&lt;version&gt;' --base-url {{ server_root_url }}/v{{ tea_version }}</code></pre>
+      </div>
+      <p class="prose-sm">A release that hasn't been looked up before is read from its Maven repository on the first TEA query.</p>
+    </section>
+  </div>
+{% endblock %}

@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+
+{% block title %}{% if active_format %}{{ active_format }} SBOMs for Spring Boot Applications{% else %}Spring Boot Applications with SBOMs{% endif %} — rusty-springboard{% endblock %}
+
+{% block meta %}
+  <meta name="description" content="Browse {% if active_format %}{{ active_format }} {% endif %}SBOMs embedded in Spring Boot jars. {{ total }} releases with a Software Bill of Materials available for download.">
+  <meta name="keywords" content="SBOM, Maven, Spring Boot, CycloneDX, SPDX, Software Bill of Materials, Java, supply chain security{% if active_format %}, {{ active_format }}{% endif %}">
+  <link rel="canonical" href="{{ canonical_url }}">
+
+  <meta property="og:title" content="{% if active_format %}{{ active_format }} SBOMs{% else %}Spring Boot Applications with SBOMs{% endif %} — rusty-springboard">
+  <meta property="og:description" content="Browse {% if active_format %}{{ active_format }} {% endif %}SBOMs for {{ total }} Spring Boot releases.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{{ canonical_url }}">
+  <meta property="og:site_name" content="rusty-springboard">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{% if active_format %}{{ active_format }} SBOMs{% else %}Spring Boot Applications with SBOMs{% endif %}">
+  <meta name="twitter:description" content="Browse {% if active_format %}{{ active_format }} {% endif %}SBOMs for {{ total }} Spring Boot releases.">
+{% endblock %}
+
+{% block content %}
+  <div class="wrap">
+    <header class="page-head">
+      <span class="eyebrow-chip">Spring Boot applications</span>
+      <h1>{% if active_format %}{{ active_format }} SBOMs{% else %}Packages with SBOMs{% endif %}</h1>
+      <p class="lede">{{ total | thousands }} release{{ 's' if total != 1 else '' }} found</p>
+      {% include "_page_tools.html" %}
+    </header>
+
+    <nav class="segmented toolbar" aria-label="Filter by SBOM format">
+      <a href="/packages"{% if not active_format %} aria-current="page"{% endif %}>All</a>
+      <a href="/packages?format=CycloneDX"{% if active_format == 'CycloneDX' %} aria-current="page"{% endif %}>CycloneDX</a>
+      <a href="/packages?format=SPDX"{% if active_format == 'SPDX' %} aria-current="page"{% endif %}>SPDX</a>
+    </nav>
+
+    {% if packages %}
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Package</th>
+              <th scope="col">Version</th>
+              <th scope="col">SBOM formats</th>
+              <th scope="col"><span class="visually-hidden">Link</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for pkg in packages %}
+            <tr>
+              <td><a href="{{ pkg.path }}" class="pkg-link">{{ pkg.name }}</a></td>
+              <td class="mono muted">{{ pkg.version }}</td>
+              <td>
+                <div class="tags">
+                  {% for fmt in pkg.formats %}<span class="tag">{{ fmt }}</span>{% endfor %}
+                </div>
+              </td>
+              <td class="num"><a href="{{ pkg.path }}" class="row-link">View SBOM &rarr;</a></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    {% if total_pages > 1 %}
+    <nav class="pagination" aria-label="Pagination">
+      {% if page > 1 %}
+      <a href="/packages{{ prev_query }}" class="btn btn-secondary" rel="prev">&larr; Previous</a>
+      {% endif %}
+      <span>Page {{ page }} of {{ total_pages }}</span>
+      {% if page < total_pages %}
+      <a href="/packages{{ next_query }}" class="btn btn-secondary" rel="next">Next &rarr;</a>
+      {% endif %}
+    </nav>
+    {% endif %}
+
+    {% else %}
+    <div class="card notice notice-sm">
+      <h2>No packages found{% if active_format %} with {{ active_format }} SBOMs{% endif %}.</h2>
+      <p>Releases appear here once they've been looked up through the TEA API, backfilled, or found by the scheduled refresh.</p>
+    </div>
+    {% endif %}
+  </div>
+{% endblock %}

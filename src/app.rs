@@ -51,6 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/vulnerabilities", get(vulnerabilities))
         .nest(&format!("/v{TEA_VERSION}"), api.clone())
         .merge(api)
+        .merge(crate::pages::routes())
         .with_state(state)
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}Not Found — rusty-springboard{% endblock %}
+
+{% block content %}
+  <div class="wrap">
+    <div class="notice">
+      <span class="eyebrow">{{ status or 404 }}</span>
+      <h1>{% if pending %}Being indexed{% else %}Package not found{% endif %}</h1>
+      <p>{% if pending %}This release is queued to be read from its Maven repository. Try again shortly.{% else %}No SBOM data found for this package. It may not have been looked up yet: query it over the TEA API.{% endif %}</p>
+      <a class="btn btn-navy" href="/packages">Browse packages</a>
+    </div>
+  </div>
+{% endblock %}

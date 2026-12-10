@@ -1,0 +1,29 @@
+# rusty-springboard
+
+> SBOMs embedded in Spring Boot jars (META-INF/sbom/, Spring Boot 3.3+) and served by running applications (/actuator/sbom), validated and served over the Transparency Exchange API (TEA). A free resource from sbomify (https://sbomify.com/). Source: https://github.com/sbomify/rusty-springboard
+
+Every release with an SBOM has a page at {{ server_root_url }}/package/<groupId>/<artifactId>/<version>, where <groupId> keeps its dots (for example {{ server_root_url }}/package/org.springframework.boot/spring-boot-demo/3.3.0).
+
+Machine-readable versions of every page:
+
+- Markdown: add `.md` to the page URL, for example {{ server_root_url }}/package/<groupId>/<artifactId>/<version>.md and {{ server_root_url }}/packages.md. The home page is {{ server_root_url }}/index.md.
+- JSON (package pages): add `.json`. It lists every SBOM with its format, validity, media type, signature check, vulnerability scan and download URL.
+- SBOM files: each page links to the raw SBOM downloads.
+
+## Browse
+
+- [Home]({{ server_root_url }}/index.md): coverage and how to query
+- [Releases with SBOMs]({{ server_root_url }}/packages.md): every indexed release that ships an SBOM, paginated
+- [CycloneDX SBOMs]({{ server_root_url }}/packages.md?format=CycloneDX)
+- [SPDX SBOMs]({{ server_root_url }}/packages.md?format=SPDX)
+
+## TEA API
+
+- Discovery: {{ server_root_url }}/.well-known/tea, TEA {{ tea_version }} API under {{ server_root_url }}/v{{ tea_version }}/
+- Client: `pip install 'libtea[cli]'`, then `tea-cli search-releases --id-type PURL --id-value 'pkg:maven/<groupId>/<artifactId>@<version>' --base-url {{ server_root_url }}/v{{ tea_version }}`
+- A release that hasn't been looked up before is read from its Maven repository on the first TEA query; the API may answer 503 with Retry-After while it is indexed.
+
+## Notes
+
+- Only SBOMs that builds embed in their jars (or applications serve) are listed; rusty-springboard does not generate SBOMs.
+- A verified jar signature means the jar was signed by the key with that fingerprint, not that the key belongs to the project.

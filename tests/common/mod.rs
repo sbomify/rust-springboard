@@ -257,6 +257,10 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
     let sbom_dir = tempfile::tempdir().unwrap();
     let resolver = Resolver::new(Store::in_memory(sbom_dir.path()).unwrap(), repo, client, &settings);
     resolver.spawn_worker().await.unwrap();
+    tokio::spawn(rusty_springboard::pages::maintain_forever(
+        resolver.store().clone(),
+        Duration::from_millis(100),
+    ));
     let state = AppState {
         resolver: resolver.clone(),
         settings: Arc::new(settings),

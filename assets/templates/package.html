@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+
+{% block title %}SBOM for {{ name }} {{ version }} — rusty-springboard{% endblock %}
+
+{% block meta %}
+  <meta name="description" content="Download {{ formats|join(', ') }} SBOM for the Spring Boot application {{ name }} {{ version }}.{% if has_verified_signature %} Jar signature verified.{% endif %}">
+  <meta name="keywords" content="SBOM, {{ name }}, {{ version }}, {% for f in formats %}{{ f }}, {% endfor %}Software Bill of Materials, Maven, Spring Boot, Java, supply chain security">
+  <link rel="canonical" href="{{ canonical_url }}">
+
+  <meta property="og:title" content="SBOM for {{ name }} {{ version }}">
+  <meta property="og:description" content="Download {{ formats|join(', ') }} SBOM for the Spring Boot application {{ name }} (version {{ version }}).">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="{{ canonical_url }}">
+  <meta property="og:site_name" content="rusty-springboard">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="SBOM for {{ name }} {{ version }}">
+  <meta name="twitter:description" content="Download {{ formats|join(', ') }} SBOM for {{ name }} {{ version }}. Spring Boot supply chain transparency via TEA.">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": {{ name | tojson }},
+    "version": {{ version | tojson }},
+    "programmingLanguage": "Java",
+    "runtimePlatform": "Spring Boot{% if spring_boot_version %} {{ spring_boot_version }}{% endif %}",
+    "maintainer": {
+      "@type": "Organization",
+      "name": "sbomify",
+      "url": "https://sbomify.com"
+    },
+    "hasPart": [
+      {% for sbom in all_sboms %}{
+        "@type": "DigitalDocument",
+        "name": {{ sbom.path | tojson }},
+        "encodingFormat": {{ sbom.media_type | tojson }},
+        "url": {{ sbom.download_url_abs | tojson }}
+      }{% if not loop.last %},{% endif %}
+      {% endfor %}
+    ]
+  }
+  </script>
+{% endblock %}
+
+{% block content %}
+  {% set check_icon %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>{% endset %}
+  {% set cross_icon %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18L18 6M6 6l12 12"/></svg>{% endset %}
+  <article class="wrap">
+    <header class="page-head">
+      <nav class="breadcrumbs" aria-label="Breadcrumb">
+        <a href="/packages">Packages</a>
+        <span aria-hidden="true">/</span>
+        <span aria-current="page">{{ name }} {{ version }}</span>
+      </nav>
+      <h1>SBOM for {{ name }} <span class="version">{{ version }}</span></h1>
+      <div class="tags">
+        {% for fmt in formats %}<span class="tag">{{ fmt }}</span>{% endfor %}
+        {% if has_verified_signature %}
+        <span class="tag tag-success">{{ check_icon }} Signature verified</span>
+        {% endif %}
+        {% if vulnerability_scan.scanned_sboms %}
+        {% if vulnerabilities %}
+        <a href="#vulnerabilities-heading" class="tag {{ 'tag-danger' if vulnerability_scan.severity_counts.critical or vulnerability_scan.severity_counts.high else 'tag-warning' }}">{{ vulnerabilities|length }} known vulnerabilit{{ "y" if vulnerabilities|length == 1 else "ies" }}</a>
+        {% else %}
+        <span class="tag tag-success">No known vulnerabilities</span>
+        {% endif %}
+        {% endif %}
+      </div>
+      {% include "_page_tools.html" %}
+    </header>
+
+    <section class="section card card-body" aria-labelledby="info-heading">
+      <h2 id="info-heading" class="visually-hidden">Package information</h2>
+      <dl class="meta-grid">
+        <div>
+          <dt>Package URL</dt>
+          <dd class="mono break">{{ purl }}</dd>
+        </div>
+        {% if spring_boot_version %}
+        <div>
+          <dt>Spring Boot</dt>
+          <dd>{{ spring_boot_version }}</dd>
+        </div>
+        {% endif %}
+        {% if release_date %}
+        <div>
+          <dt>Published</dt>
+          <dd>{{ release_date }}</dd>
+        </div>
+        {% endif %}
+        {% if repository_url %}
+        <div>
+          <dt>Maven repository</dt>
+          <dd><a href="{{ repository_url }}" class="link break" rel="noopener nofollow">{{ name }} {{ version }}</a></dd>
+        </div>
+        {% endif %}
+      </dl>
+    </section>
+
+    <section class="section" aria-labelledby="sboms-heading">
+      <div class="section-head">
+        <h2 id="sboms-heading">Available SBOMs</h2>
+        <p>Read from <code>META-INF/sbom/</code> in each jar, or from a running application's <code>/actuator/sbom</code>.</p>
+      </div>
+      {% for component in components %}
+      <div class="card wheel">
+        <div class="card-head">
+          <div class="wheel-title">
+            <h3>{{ component.name }}</h3>
+            {% if component.signature and component.signature.status == "verified" %}
+            <span class="tag tag-success" title="Signed by key {{ component.signature.fingerprint }}">{{ check_icon }} Signed</span>
+            {% elif component.signature and component.signature.status == "failed" %}
+            <span class="tag tag-danger" title="{{ component.signature.reason or 'Verification failed' }}">{{ cross_icon }} Signature failed</span>
+            {% endif %}
+          </div>
+          {% if component.signature and component.signature.status == "verified" %}
+          <div class="wheel-meta">
+            <span>Key: <b class="mono">{{ component.signature.fingerprint }}</b></span>
+            {% for uid in component.signature.user_ids %}<span>{{ uid }}</span>{% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% for sbom in component.sboms %}
+        <div class="sbom-row">
+          <div class="sbom-file">
+            {% if sbom.valid is not none %}
+            <span class="icon {% if sbom.valid %}ok{% else %}bad{% endif %}" title="{% if sbom.valid %}Valid{% else %}Invalid: {{ sbom.validation_error }}{% endif %}">
+              {% if sbom.valid %}{{ check_icon }}{% else %}{{ cross_icon }}{% endif %}
+              <span class="visually-hidden">{% if sbom.valid %}Valid{% else %}Invalid{% endif %}</span>
+            </span>
+            {% endif %}
+            <div class="sbom-file-text">
+              <div class="name">{{ sbom.name }}</div>
+              <div class="kind">
+                {% if sbom.format %}<span>{{ sbom.format }}</span>{% endif %}
+                <span>{{ sbom.media_type }}</span>
+                {% if sbom.vulnerability_count is not none %}<span>{% if sbom.vulnerability_count %}{{ sbom.vulnerability_count }} known vulnerabilit{{ "y" if sbom.vulnerability_count == 1 else "ies" }}{% else %}no known vulnerabilities{% endif %}</span>{% endif %}
+              </div>
+            </div>
+          </div>
+          <a href="{{ sbom.download_url }}" rel="nofollow" class="btn btn-navy" download>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+            Download
+          </a>
+        </div>
+        {% endfor %}
+      </div>
+      {% endfor %}
+      <p class="prose-sm muted">A verified signature means the jar was signed by the key with that fingerprint. It does not mean the key belongs to the project.</p>
+    </section>
+
+    {% if vulnerability_scan.scanned_sboms %}
+    <section class="section" aria-labelledby="vulnerabilities-heading">
+      <div class="section-head">
+        <h2 id="vulnerabilities-heading">Known vulnerabilities</h2>
+        <p>Components listed in these SBOMs, matched against the <a href="https://osv.dev/" class="link" rel="noopener">OSV database</a>{% if vulnerability_scan.scanned_at %} as of {{ vulnerability_scan.scanned_at }}{% endif %}{% if vulnerability_scan.scanned_sboms < vulnerability_scan.total_sboms %} ({{ vulnerability_scan.scanned_sboms }} of {{ vulnerability_scan.total_sboms }} SBOMs scanned so far){% endif %}.</p>
+      </div>
+      {% if vulnerabilities %}
+      <div class="card">
+        <div class="table-wrap">
+          <table class="table-compact vulns">
+            <thead>
+              <tr>
+                <th scope="col">Vulnerability</th>
+                <th scope="col">Severity</th>
+                <th scope="col">Component</th>
+                <th scope="col">Fixed in</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for v in vulnerabilities %}
+              <tr>
+                <td>
+                  <a href="{{ v.url }}" class="link mono" rel="noopener{% if not v.insights %} nofollow{% endif %}">{{ v.id }}</a>
+                  {% if v.summary %}<div class="vuln-summary">{{ v.summary }}</div>{% endif %}
+                </td>
+                <td><span class="tag {% if v.severity in ['critical', 'high'] %}tag-danger{% elif v.severity == 'medium' %}tag-warning{% endif %}">{{ v.severity|capitalize }}{% if v.score %} {{ v.score }}{% endif %}</span></td>
+                <td><span class="mono vuln-component">{{ v.package }} {{ v.version }}</span><div class="vuln-summary">{{ v.ecosystem }}{% if v.components|length < components|length %} · {{ v.components|length }} of {{ components|length }} jars{% endif %}</div></td>
+                <td class="mono">{{ v.fixed|join(', ') if v.fixed else '—' }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% else %}
+      <div class="card card-body"><p class="prose-sm">OSV has no known vulnerabilities for the components these SBOMs list.</p></div>
+      {% endif %}
+    </section>
+    {% endif %}
+
+    <section class="section card card-body" aria-labelledby="tea-heading">
+      <h2 id="tea-heading">Access via TEA</h2>
+      <p class="prose-sm">Use the <a href="https://github.com/CycloneDX/transparency-exchange-api" class="link" rel="noopener">Transparency Exchange API</a> to fetch this SBOM programmatically:</p>
+      <div class="code">
+        <pre><code>pip install 'libtea[cli]'
+tea-cli search-releases --id-type PURL --id-value '{{ purl }}' --base-url {{ server_root_url }}/v{{ tea_version }}</code></pre>
+      </div>
+    </section>
+
+    <aside class="cta">
+      <div>
+        <h2>Manage SBOMs for your own releases</h2>
+        <p>sbomify collects, shares and monitors SBOMs across every product you ship.</p>
+      </div>
+      <a class="btn btn-secondary" href="https://sbomify.com/">Learn more</a>
+    </aside>
+  </article>
+{% endblock %}
