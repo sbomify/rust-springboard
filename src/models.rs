@@ -114,6 +114,13 @@ pub struct SbomRecord {
     pub sha256: String,
     /// Content size in bytes.
     pub size: u64,
+    /// Whether it conforms to its format's schema; `None` when its format isn't checked (XML,
+    /// tag-value, SPDX 3). See [`crate::validate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid: Option<bool>,
+    /// The first schema error, when it doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_error: Option<String>,
 }
 
 impl SbomRecord {

@@ -42,6 +42,7 @@ zip.rs         ZIP reader over a ByteSource (ranges or a scratch file), ZIP64, C
 jar.rs         Manifest parsing, which members are SBOMs
 actuator.rs    GET /sbom and /sbom/{id}
 sbom_format.rs Content-based format detection                                (py: services/sbom_format.py)
+validate.rs    Streaming JSON Schema validation against the vendored schemas/ (py: validate_sbom)
 purl.rs        Maven PURL parsing; coordinates restricted to path-safe characters
 uuids.rs       Deterministic UUID v5                                         (py: services/uuids.py)
 ```
@@ -53,6 +54,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - Handlers never do upstream I/O directly; only the resolver does, and Maven work only as a job from the `jobs` table.
 - DuckDB allows one writing process: everything that writes runs in the server process. A CLI command that changes state goes through the admin API, or is documented as "server stopped" (`lookup`, `poll`). `Store::release_leases` at startup relies on this.
 - Don't index `jobs` columns other than the key: DuckDB rewrites indexed rows on update, and claims update lease columns constantly.
+- Schema validation streams too: `validate.rs` interprets the vendored schemas over serde visitors, never a `serde_json::Value` of a document. Update a schema by replacing the file under `schemas/` (and its commit in `schemas/README.md`); `tests/validate.rs` runs the upstream conformance documents in `tests/fixtures/sboms/`.
 - Never put SBOM content in the database, and never read a whole SBOM into memory (no `read_to_end`, `Vec<u8>` of content, `serde_json::Value` of a document). Stream through `AsyncBlobWriter` / `StagedBlob::reader` / `VerifiedReader`. `Store::save_component` moves staged blobs into place under the database lock, before the commit, and `sboms` stores only the digest.
 - DuckDB: `BIGINT` (not `INTEGER`, which is 32-bit), sequences for `pos`, `$n` parameters.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.

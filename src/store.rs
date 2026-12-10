@@ -6,7 +6,7 @@
 //! | `products` | One row per product PURL, with its display name and UUID |
 //! | `releases` | One row per product release; `pos` is the catalog's `createdDate` order |
 //! | `components` | One row per component, its record as JSON; `pos` orders the component release catalog |
-//! | `sboms` | Each artifact's media type and the SHA-256 of its content in the [`BlobStore`] |
+//! | `sboms` | Each artifact's media type, format, schema validation, and the SHA-256 of its content in the [`BlobStore`] |
 //! | `entities` | Every TEA UUID served, and what it names |
 //! | `missing` | Archives the repository doesn't have, and when that was last checked |
 //! | `jobs` | The work queue (see [`crate::jobs`]): one row per key, with priority, lease and retry state |
@@ -76,7 +76,12 @@ CREATE TABLE IF NOT EXISTS sboms (
     uuid VARCHAR PRIMARY KEY,
     component_key VARCHAR NOT NULL,
     media_type VARCHAR NOT NULL,
-    blob VARCHAR NOT NULL
+    blob VARCHAR NOT NULL,
+    path VARCHAR NOT NULL,
+    format VARCHAR NOT NULL,
+    -- Schema validation (crate::validate): NULL when the format isn't checked.
+    valid BOOLEAN,
+    validation_error VARCHAR
 );
 CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);
 CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);
@@ -153,6 +158,25 @@ fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<Compon
         component.first_seen = decode_record(&previous)?.first_seen;
     }
     Ok(component)
+}
+
+/// A stored SBOM that fails its schema.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InvalidSbom {
+    /// The product's PURL.
+    pub product_purl: String,
+    /// The release version.
+    pub version: String,
+    /// The component (jar or actuator target) it belongs to.
+    pub component: String,
+    /// Its path in the jar, or actuator id.
+    pub path: String,
+    /// Format and version.
+    pub format: String,
+    /// The first schema error.
+    pub error: Option<String>,
+    /// Its artifact UUID.
+    pub artifact: String,
 }
 
 /// What queueing an interactive lookup did.
@@ -260,6 +284,8 @@ impl Store {
     /// The SBOMs arrive staged on disk (see [`crate::blobs`]). They are moved into place under the
     /// database lock, before the commit, so a concurrent replacement can never delete a file a new
     /// row is about to point at; staged SBOMs no record names are discarded.
+    // One transaction, read top to bottom; splitting it would only hide the order of its steps.
+    #[allow(clippy::too_many_lines)]
     pub fn save_component(
         &self,
         product_purl: &str,
@@ -341,8 +367,10 @@ impl Store {
                         component.key
                     ])?;
                 }
-                let mut sbom =
-                    tx.prepare("INSERT INTO sboms (uuid, component_key, media_type, blob) VALUES ($1, $2, $3, $4)")?;
+                let mut sbom = tx.prepare(
+                    "INSERT INTO sboms (uuid, component_key, media_type, blob, path, format, valid, validation_error)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )?;
                 for s in &component.sboms {
                     let uuid = s.uuid.to_string();
                     let Some(blob) = staged.remove(&s.uuid) else {
@@ -350,7 +378,16 @@ impl Store {
                     };
                     let sha256 = blob.sha256.clone();
                     blob_store.persist(blob)?;
-                    sbom.execute(params![uuid, component.key, s.media_type, sha256])?;
+                    sbom.execute(params![
+                        uuid,
+                        component.key,
+                        s.media_type,
+                        sha256,
+                        s.path,
+                        s.format,
+                        s.valid,
+                        s.validation_error
+                    ])?;
                     entity.execute(params![
                         uuid,
                         EntityKind::Artifact.as_str(),
@@ -780,6 +817,30 @@ impl Store {
         })
     }
 
+    /// Stored SBOMs that fail their schema, by product, version and path, at most `limit`.
+    pub fn invalid_sboms(&self, limit: usize) -> Result<Vec<InvalidSbom>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT r.product_purl, r.version, c.name, s.path, s.format, s.validation_error, s.uuid
+                 FROM sboms s JOIN components c ON c.key = s.component_key JOIN releases r ON r.pos = c.release_pos
+                 WHERE s.valid = false
+                 ORDER BY r.product_purl, r.version, c.name, s.path LIMIT $1",
+            )?
+            .query_map(params![sql_limit(limit)], |r| {
+                Ok(InvalidSbom {
+                    product_purl: r.get(0)?,
+                    version: r.get(1)?,
+                    component: r.get(2)?,
+                    path: r.get(3)?,
+                    format: r.get(4)?,
+                    error: r.get(5)?,
+                    artifact: r.get(6)?,
+                })
+            })?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
     /// Where an SBOM's content is: its digest in [`Store::blobs`], and its media type. The content
     /// itself is never read through the database; stream it with
     /// [`BlobStore::open_verified`](crate::blobs::BlobStore::open_verified).
@@ -865,6 +926,8 @@ mod tests {
                     media_type: "application/vnd.cyclonedx+json".into(),
                     sha256: "00".into(),
                     size: 1,
+                    valid: Some(i % 2 == 0),
+                    validation_error: (i % 2 == 1).then(|| "/: required property \"x\" is missing".to_owned()),
                 }
             })
             .collect();
@@ -909,6 +972,12 @@ mod tests {
         let (content, media_type) = read(&store, &c.sboms[1].uuid).unwrap();
         assert_eq!(content, contents[1].1);
         assert_eq!(media_type, "application/vnd.cyclonedx+json");
+        let invalid = store.invalid_sboms(10).unwrap();
+        assert_eq!(
+            invalid.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            ["META-INF/sbom/1.cdx.json"]
+        );
+        assert!(invalid[0].error.as_deref().unwrap().contains("\"x\""));
 
         // Saved again with fewer SBOMs: the dropped one is gone.
         let (c2, contents2) = component("k1", "app-1.0.jar", "1.0", 1);

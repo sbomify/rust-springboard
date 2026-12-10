@@ -43,6 +43,7 @@ pub mod sbom_format;
 pub mod store;
 pub mod tea;
 pub mod uuids;
+pub mod validate;
 pub mod zip;
 
 /// The TEA specification version this server implements.

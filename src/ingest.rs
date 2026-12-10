@@ -10,6 +10,7 @@ use crate::jar;
 use crate::maven::{FetchError, Lookup, MavenRepository};
 use crate::models::{ComponentRecord, SbomRecord, Source};
 use crate::purl::{self, MavenCoordinates};
+use crate::sbom_format::Inspection;
 use crate::store::now;
 use crate::uuids;
 use crate::zip::ZipError;
@@ -38,14 +39,16 @@ pub enum IngestError {
     Unusable(String),
 }
 
-fn sbom_record(key: &str, path: &str, format: &str, media_type: &str, staged: &StagedBlob) -> SbomRecord {
+fn sbom_record(key: &str, path: &str, inspection: &Inspection, staged: &StagedBlob) -> SbomRecord {
     SbomRecord {
         uuid: uuids::artifact(key, path),
         path: path.to_owned(),
-        format: format.to_owned(),
-        media_type: media_type.to_owned(),
+        format: inspection.detected.format.clone(),
+        media_type: inspection.detected.media_type.to_owned(),
         sha256: staged.sha256.clone(),
         size: staged.size,
+        valid: inspection.validation.as_flag(),
+        validation_error: inspection.validation.error().map(str::to_owned),
     }
 }
 
@@ -95,9 +98,7 @@ pub async fn maven(
                         tracing::info!(archive = %component.purl, %path, %reason, "skipped SBOM candidate");
                     }
                     for found in scan.sboms {
-                        let detected = &found.inspection.detected;
-                        let record =
-                            sbom_record(&key, &found.path, &detected.format, detected.media_type, &found.staged);
+                        let record = sbom_record(&key, &found.path, &found.inspection, &found.staged);
                         contents.push((record.uuid, found.staged));
                         component.sboms.push(record);
                     }
@@ -164,8 +165,7 @@ pub async fn actuator(
     let mut contents = Vec::new();
     let mut records = Vec::new();
     for sbom in sboms {
-        let detected = &sbom.inspection.detected;
-        let record = sbom_record(&key, &sbom.id, &detected.format, detected.media_type, &sbom.staged);
+        let record = sbom_record(&key, &sbom.id, &sbom.inspection, &sbom.staged);
         contents.push((record.uuid, sbom.staged));
         records.push(record);
     }
