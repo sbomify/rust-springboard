@@ -81,6 +81,10 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 
 `tests/common` builds Spring Boot-shaped jars with the `zip` crate, serves them from a wiremock repository that honours `Range` (`RangeFile`), starts the real server on an ephemeral port over an in-memory store, and drives it with `libtea-client` (a `Service` restricted to the test server by `DestinationPolicy::allow_origin`). Tests never touch the network.
 
+## Deployment
+
+`deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
+
 ## Design docs
 
 - `docs/FUTURE.md`: what pypi-tea has that this doesn't yet, and other deferred items.
