@@ -76,3 +76,8 @@ doc_markdown = "allow"
 debug = false
 [profile.test.package.libduckdb-sys]
 debug = false
+
+# Its own main: the test binary doubles as an osv-scanner stand-in (see the file).
+[[test]]
+name = "osv"
+harness = false
