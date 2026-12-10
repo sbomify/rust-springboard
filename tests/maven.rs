@@ -19,7 +19,9 @@ async fn discovers_and_downloads_the_embedded_sbom() {
     let sbom = cyclonedx("com.example", "demo", "1.0.0");
     let jar = spring_boot_jar(Some(&sbom));
     publish(&repo, JAR, jar.clone(), true, Duration::ZERO).await;
-    let server = start(Some(&repo), |_| {}).await;
+    // This test counts repository requests. A signature check would fetch the whole jar and its
+    // `.asc` in the background, at an unpredictable moment; it has its own tests.
+    let server = start(Some(&repo), |s| s.signature_verification = false).await;
     let service = server.service();
 
     let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
