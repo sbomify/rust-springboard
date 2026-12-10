@@ -97,6 +97,15 @@ pub fn component_release(component: &ComponentRecord) -> ComponentRelease {
         distribution.description = Some(component.name.clone());
         distribution.identifiers = Some(vec![purl_id(&component.purl)]);
         distribution.url = Some(url.clone());
+        // Point at the `.asc` once it is known to exist.
+        if component.signature.as_ref().is_some_and(|s| {
+            !matches!(
+                s.jar,
+                crate::signatures::SignatureStatus::NotAvailable | crate::signatures::SignatureStatus::Disabled
+            )
+        }) {
+            distribution.signature_url = Some(format!("{url}.asc"));
+        }
         let checksums: Vec<_> = component
             .digests
             .iter()

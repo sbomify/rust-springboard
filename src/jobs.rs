@@ -25,6 +25,8 @@ pub const PRIORITY_INTERACTIVE: i64 = 0;
 pub const PRIORITY_BACKFILL: i64 = 5;
 /// The scheduled refresh.
 pub const PRIORITY_REFRESH: i64 = 9;
+/// Signature checks: they download whole jars, so they come after every other kind of work.
+pub const PRIORITY_SIGNATURE: i64 = 10;
 
 /// How long a claim lasts.
 pub const LEASE: Duration = Duration::from_secs(600);
@@ -41,6 +43,8 @@ pub enum JobKind {
     /// Read the artifact's `maven-metadata.xml` and queue, at the job's own priority, every version of
     /// the archive that isn't stored or known to be missing.
     Versions,
+    /// Verify the stored archive's OpenPGP signature (see [`crate::signatures`]).
+    Signature,
 }
 
 impl JobKind {
@@ -50,6 +54,7 @@ impl JobKind {
         match self {
             Self::Archive => "archive",
             Self::Versions => "versions",
+            Self::Signature => "signature",
         }
     }
 
@@ -59,6 +64,7 @@ impl JobKind {
         match s {
             "archive" => Some(Self::Archive),
             "versions" => Some(Self::Versions),
+            "signature" => Some(Self::Signature),
             _ => None,
         }
     }
@@ -103,6 +109,18 @@ impl NewJob {
         Self {
             key: versions_key(&coords),
             kind: JobKind::Versions,
+            coords,
+        }
+    }
+}
+
+impl NewJob {
+    /// Verify the signature of the stored archive `coords` names.
+    #[must_use]
+    pub fn signature(coords: MavenCoordinates) -> Self {
+        Self {
+            key: format!("signature:{}", coords.component_key()),
+            kind: JobKind::Signature,
             coords,
         }
     }

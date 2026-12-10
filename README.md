@@ -91,6 +91,27 @@ General JSON Schema validators load the whole document. An SBOM is untrusted inp
 
 No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents: all 110 valid CycloneDX documents and both SPDX examples pass, and 65 of the 66 invalid CycloneDX documents are rejected. The one that isn't has duplicate `bom-ref`s.
 
+### Signature verification
+
+Maven Central requires an OpenPGP signature beside every file it publishes (`<file>.asc`). rusty-springboard checks the signature of every stored jar, and of its `.pom`. This is the Maven counterpart of pypi-tea's PEP 740 attestations.
+
+| Status | Meaning |
+|---|---|
+| `verified` | The jar's bytes were signed by the key with this `fingerprint`, which was neither revoked nor expired when it signed. The key's `user_ids` are recorded as the key states them |
+| `not_available` | The repository has no `.asc` |
+| `unknown_key` | The keyserver doesn't have the signing key |
+| `failed` | A bad signature, a signature over different bytes, or a revoked or expired key |
+| `unchecked` | The jar is over `SPRINGBOARD_MAX_ARCHIVE_BYTES` |
+| `disabled` | `SPRINGBOARD_SIGNATURE_VERIFICATION=false` |
+
+**What `verified` does and doesn't mean.** It means the jar was signed by *that* key. It does **not** mean the key belongs to the project or its developers: nothing ties a Maven groupId to an OpenPGP key, and anyone can upload a key to a keyserver with any name in it. Treat the fingerprint as something to compare against a key you already trust.
+
+- **Off the lookup path.** A signature covers every byte of the jar, which is far more traffic than the range reads used for SBOMs. So it is checked by a job queued after the SBOMs are stored, at the lowest priority (10), behind every other kind of work. The jar is streamed through the verifier, never held in memory or written to disk, and capped at `SPRINGBOARD_MAX_ARCHIVE_BYTES`.
+- **Keys.** Keys are fetched by the signature's issuer fingerprint (or key ID, for older signatures) from the keyserver's VKS API, `keys.openpgp.org` by default. They are cached in DuckDB, at most 1 MiB each. Every `SPRINGBOARD_KEY_RECHECK_SECONDS`, a key that signed a verified jar is fetched again. If it has been revoked since, those jars become `failed`.
+- **Where it shows.** The TEA distribution's `signatureUrl` points at the `.asc` whenever one exists. The full result is at `GET /signature?purl=pkg:maven/<group>/<artifact>@<version>`, a non-TEA endpoint like pypi-tea's `/attestation`. It reads `pending` until the check has run.
+
+Verification uses [rPGP](https://github.com/rpgp/rpgp) (`pgp`, MIT/Apache-2.0), pinned to 0.21.1 because 0.22 is under 14 days old. Through it, `deny.toml` ignores three RustSec advisories, with reasons. Two are timing leaks in private-key arithmetic, and the server only ever verifies with public keys. The third is an AVX-512 bug in curve25519-dalek 4.x that only affects nightly builds. pgp 0.22 moves to fixed versions, so drop the ignores when adopting it.
+
 ### Configuration
 
 All settings are environment variables with the `SPRINGBOARD_` prefix:
@@ -112,6 +133,9 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_ACTUATOR_TARGETS` | unset | Actuator targets file (TOML, below) |
 | `SPRINGBOARD_ACTUATOR_POLL_SECONDS` | `900` | How often actuator targets are polled |
 | `SPRINGBOARD_REFRESH_INTERVAL_SECONDS` | `604800` | How often every known product is checked for new versions (weekly); `0` turns it off |
+| `SPRINGBOARD_SIGNATURE_VERIFICATION` | `true` | Verify the OpenPGP signatures (`.asc`) of stored jars and POMs |
+| `SPRINGBOARD_KEYSERVER_URL` | `https://keys.openpgp.org/` | Keyserver (VKS API) signing keys are fetched from |
+| `SPRINGBOARD_KEY_RECHECK_SECONDS` | `604800` | How often a signing key is fetched again, to notice a revocation |
 | `SPRINGBOARD_ADMIN_BIND` | `127.0.0.1:8001` | Listen address of the admin API used by `rusty-springboard queue`; must be loopback; empty turns it off |
 
 Logging follows `RUST_LOG` (default `info`).
@@ -146,6 +170,7 @@ All upstream work on jars runs from a `jobs` table in DuckDB, inside the server 
 | `0` interactive | A lookup of a release that isn't stored. Someone is waiting for it |
 | `5` backfill | Archives or products an operator queued with `rusty-springboard queue backfill` |
 | `9` refresh | The scheduled check for new versions, or `rusty-springboard queue refresh` |
+| `10` signature | Verifying a stored jar's OpenPGP signature ([Signature verification](#signature-verification)) |
 
 - **Order.** Lower priorities run first, and jobs of equal priority run oldest first.
 - **Dedupe.** There is one job per archive. Queueing an archive that is already queued only raises its priority, and a raise also cancels any retry delay, so a lookup never waits behind a refresh job's backoff.

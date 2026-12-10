@@ -190,19 +190,21 @@ async fn admin_api_backfills_and_reports_the_queue() {
     eventually("the backfilled release", || stored(&store, key("1.0.0"))).await;
     eventually("every listed version", || stored(&store, key("2.0.0"))).await;
 
-    // A job's archive is stored before the job itself is removed, so the queue drains a moment
-    // after the last archive appears.
-    eventually("an empty queue", || async {
-        let status: QueueStatus = http
-            .get(format!("{base}/queue"))
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .map(|b| serde_json::from_slice(&b).unwrap())
-            .unwrap();
-        status == QueueStatus::default()
+    // Each stored jar's signature check runs after it; then the queue is empty.
+    eventually("an empty queue", || {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let status: QueueStatus = http
+                .get(format!("{base}/queue"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .map(|b| serde_json::from_slice(&b).unwrap())
+                .unwrap();
+            status == QueueStatus::default()
+        }
     })
     .await;
 

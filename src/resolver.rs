@@ -23,9 +23,10 @@ use tokio::sync::{Notify, Semaphore, watch};
 use crate::config::{ActuatorTarget, Settings};
 use crate::ingest::{self, IngestError, Resolved};
 use crate::jobs::{self, Job, JobKind, NewJob};
-use crate::maven::MavenRepository;
+use crate::maven::{FetchError, MavenRepository};
 use crate::models::{ReleaseRecord, Source};
 use crate::purl::MavenCoordinates;
+use crate::signatures::{self, Issuer, Keyserver, SignatureRecord, SignatureStatus, Streamed};
 use crate::store::{Enqueued, Store, StoreError, now};
 
 /// Why a lookup has no answer yet.
@@ -81,6 +82,17 @@ struct Inner {
     resolve_wait: Duration,
     max_pending: usize,
     missing_retry: Duration,
+    /// Signature verification; `None` when it is turned off.
+    signatures: Option<SignatureContext>,
+}
+
+/// What signature jobs need.
+struct SignatureContext {
+    keyserver: Keyserver,
+    /// For whole-jar downloads: a read timeout rather than a deadline on the whole transfer.
+    client: reqwest::Client,
+    max_archive_bytes: u64,
+    key_recheck: Duration,
 }
 
 /// Resolves releases on demand, runs the work queue, and polls actuator targets. Cheap to clone.
@@ -102,6 +114,21 @@ impl Resolver {
             resolve_wait: settings.resolve_wait,
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
+            signatures: settings.signature_verification.then(|| {
+                let client = reqwest::Client::builder()
+                    .user_agent(crate::USER_AGENT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(settings.upstream_timeout)
+                    .read_timeout(settings.upstream_timeout)
+                    .build()
+                    .unwrap_or_default();
+                SignatureContext {
+                    keyserver: Keyserver::new(settings.keyserver_url.clone(), client.clone()),
+                    client,
+                    max_archive_bytes: settings.max_archive_bytes,
+                    key_recheck: settings.key_recheck_interval,
+                }
+            }),
         }))
     }
 
@@ -299,6 +326,7 @@ impl Resolver {
         match job.kind {
             JobKind::Archive => self.resolve_maven(&job.coords).await,
             JobKind::Versions => self.queue_new_versions(&job.coords, job.priority).await,
+            JobKind::Signature => self.check_signature(&job.coords).await,
         }
     }
 
@@ -308,10 +336,28 @@ impl Resolver {
         };
         let started = std::time::Instant::now();
         match ingest::maven(repo, coords, self.0.store.blobs()).await {
-            Ok(Some(resolved)) => {
+            Ok(Some(mut resolved)) => {
                 let sboms = resolved.component.sboms.len();
+                let readable = resolved.component.url.is_some() && resolved.component.error.is_none();
+                if self.0.signatures.is_none() {
+                    resolved.component.signature = Some(SignatureRecord {
+                        jar: SignatureStatus::Disabled,
+                        pom: None,
+                        checked_at: now(),
+                    });
+                }
                 self.save(resolved).await.map_err(|e| e.to_string())?;
                 tracing::info!(archive = %coords, sboms, elapsed_ms = started.elapsed().as_millis(), "archive indexed");
+                if readable && self.0.signatures.is_some() {
+                    // After the SBOMs are stored, and behind every other kind of work.
+                    let job = NewJob::signature(coords.clone());
+                    self.0
+                        .store
+                        .call(move |s| s.enqueue(&[job], jobs::PRIORITY_SIGNATURE, None))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.0.wake.notify_one();
+                }
                 Ok(Outcome::Stored)
             }
             Ok(None) => {
@@ -324,6 +370,233 @@ impl Resolver {
                 Ok(Outcome::Missing)
             }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    // --- signatures ---
+
+    /// Verify the OpenPGP signature of the stored archive `coords` names, and of its `.pom`, and record
+    /// the result on the component. `Err` (a network failure) is retried.
+    async fn check_signature(&self, coords: &MavenCoordinates) -> Result<Outcome, String> {
+        let Some(ctx) = &self.0.signatures else {
+            return Ok(Outcome::Stored);
+        };
+        let key = coords.component_key();
+        let k = key.clone();
+        let component = self
+            .0
+            .store
+            .call(move |s| s.component(&k))
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(url) = component.and_then(|c| c.url) else {
+            return Ok(Outcome::Missing);
+        };
+        let (jar, signer) = self
+            .signature_of(ctx, &url, Some(ctx.max_archive_bytes))
+            .await
+            .map_err(|e| e.to_string())?;
+        let pom = match signatures::pom_url(coords, &url) {
+            Some(pom_url) => Some(
+                self.signature_of(ctx, &pom_url, None)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+                    .name()
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        tracing::info!(archive = %coords, status = jar.name(), pom = pom.as_deref().unwrap_or("-"), "signature checked");
+        let record = SignatureRecord {
+            jar,
+            pom,
+            checked_at: now(),
+        };
+        self.0
+            .store
+            .call(move |s| {
+                let signer = signer.as_ref().map(|(l, f)| (l.as_str(), f.as_str()));
+                s.set_signature(&key, &record, signer)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Outcome::Stored)
+    }
+
+    /// Check the `.asc` of the file at `url`. With `max`, the file is streamed through the verifier (at
+    /// most `max` bytes); without, it is small (a `.pom`) and read whole, up to
+    /// [`signatures::MAX_POM_BYTES`]. A verified file also returns its signer (`(lookup, fingerprint)`).
+    async fn signature_of(
+        &self,
+        ctx: &SignatureContext,
+        url: &str,
+        max: Option<u64>,
+    ) -> Result<(SignatureStatus, Option<(String, String)>), FetchError> {
+        let failed =
+            |reason: String, fingerprint: Option<String>| (SignatureStatus::Failed { reason, fingerprint }, None);
+        let Some(asc) = signatures::fetch_signature(&ctx.client, url).await? else {
+            return Ok((SignatureStatus::NotAvailable, None));
+        };
+        let signature = match signatures::parse_signature(&asc) {
+            Ok(s) => s,
+            Err(reason) => return Ok(failed(reason, None)),
+        };
+        let Some(issuer) = signatures::issuer(&signature) else {
+            return Ok(failed("the signature names no issuer".to_owned(), None));
+        };
+        let Some(armored) = self.key_for(ctx, &issuer).await? else {
+            return Ok((
+                SignatureStatus::UnknownKey {
+                    issuer: issuer.hex().to_owned(),
+                },
+                None,
+            ));
+        };
+        let key = match signatures::parse_key(armored.as_bytes()) {
+            Ok(k) => k,
+            Err(reason) => return Ok(failed(reason, None)),
+        };
+        let checked = match signatures::check_key(&key, &signature, &issuer) {
+            Ok(c) => c,
+            Err(reason) => return Ok(failed(reason, Some(signatures::primary_fingerprint(&key)))),
+        };
+        let signed_at = signature.created().map(|t| i64::from(t.as_secs()));
+        let verdict = match max {
+            Some(max) => {
+                match signatures::verify_download(&ctx.client, url, max, signature, checked.signer.clone()).await? {
+                    Streamed::Done(v) => v,
+                    Streamed::TooLarge => {
+                        let reason = format!("the file is over {max} bytes (SPRINGBOARD_MAX_ARCHIVE_BYTES)");
+                        return Ok((SignatureStatus::Unchecked { reason }, None));
+                    }
+                    Streamed::Missing => {
+                        let reason = "the repository no longer has the file".to_owned();
+                        return Ok((SignatureStatus::Unchecked { reason }, None));
+                    }
+                }
+            }
+            None => match signatures::fetch_small(&ctx.client, url, signatures::MAX_POM_BYTES).await? {
+                Some(bytes) => signatures::verify(&signature, &checked.signer, bytes.as_slice()),
+                None => return Ok((SignatureStatus::NotAvailable, None)),
+            },
+        };
+        Ok(match verdict {
+            Ok(()) => (
+                SignatureStatus::Verified {
+                    fingerprint: checked.fingerprint.clone(),
+                    user_ids: checked.user_ids,
+                    signed_at,
+                },
+                Some((issuer.hex().to_owned(), checked.fingerprint)),
+            ),
+            Err(reason) => failed(reason, Some(checked.fingerprint)),
+        })
+    }
+
+    /// The armored key `issuer` names, from the cache while it is fresh, else from the keyserver.
+    async fn key_for(&self, ctx: &SignatureContext, issuer: &Issuer) -> Result<Option<String>, FetchError> {
+        let lookup = issuer.hex().to_owned();
+        let l = lookup.clone();
+        let cached = self
+            .0
+            .store
+            .call(move |s| s.cached_key(&l))
+            .await
+            .map_err(|e| FetchError(e.to_string()))?;
+        if let Some((armored, at)) = cached {
+            let ttl = if armored.is_some() {
+                ctx.key_recheck
+            } else {
+                self.0.missing_retry
+            };
+            if now() - at < i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX) {
+                return Ok(armored);
+            }
+        }
+        let fetched = ctx.keyserver.fetch(issuer).await?;
+        let armored = fetched.map(|b| String::from_utf8_lossy(&b).into_owned());
+        let a = armored.clone();
+        self.0
+            .store
+            .call(move |s| s.put_key(&lookup, a.as_deref(), now()))
+            .await
+            .map_err(|e| FetchError(e.to_string()))?;
+        Ok(armored)
+    }
+
+    /// Fetch again every signing key not fetched for `interval`, and fail the signature of every
+    /// archive whose key has since been revoked. Returns how many archives that changed.
+    pub async fn recheck_keys(&self, interval: Duration) -> Result<usize, StoreError> {
+        let Some(ctx) = &self.0.signatures else {
+            return Ok(0);
+        };
+        let before = now() - i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
+        let stale = self.0.store.call(move |s| s.stale_signing_keys(before)).await?;
+        let mut changed = 0;
+        for lookup in stale {
+            let issuer = if lookup.len() == 16 {
+                Issuer::KeyId(lookup.clone())
+            } else {
+                Issuer::Fingerprint(lookup.clone())
+            };
+            let fetched = match ctx.keyserver.fetch(&issuer).await {
+                Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                // Gone from the keyserver, or it failed: keep what is known; try again next time.
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(key = %lookup, error = %e, "re-fetching a signing key failed");
+                    continue;
+                }
+            };
+            let revoked = signatures::parse_key(fetched.as_bytes()).is_ok_and(|k| signatures::is_revoked(&k));
+            let l = lookup.clone();
+            let signed = self
+                .0
+                .store
+                .call(move |s| {
+                    s.put_key(&l, Some(&fetched), now())?;
+                    if revoked {
+                        s.components_signed_by(&l)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+                .await?;
+            for (component, fingerprint) in signed {
+                let record = SignatureRecord {
+                    jar: SignatureStatus::Failed {
+                        reason: "the key has been revoked".to_owned(),
+                        fingerprint: Some(fingerprint),
+                    },
+                    pom: None,
+                    checked_at: now(),
+                };
+                self.0
+                    .store
+                    .call(move |s| s.set_signature(&component, &record, None))
+                    .await?;
+                changed += 1;
+            }
+            if revoked {
+                tracing::warn!(key = %lookup, archives = changed, "a signing key was revoked");
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Re-check signing keys whenever they are older than `SPRINGBOARD_KEY_RECHECK_SECONDS`, forever.
+    pub async fn recheck_keys_forever(self) {
+        let Some(interval) = self.0.signatures.as_ref().map(|c| c.key_recheck) else {
+            return;
+        };
+        let mut ticker = tokio::time::interval(REFRESH_CHECK.min(interval.max(Duration::from_secs(1))));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = self.recheck_keys(interval).await {
+                tracing::warn!(error = %e, "re-checking signing keys failed");
+            }
         }
     }
 

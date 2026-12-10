@@ -9,6 +9,14 @@ ignore = [
     # it arrives only through duckdb -> arrow, which depends on it unconditionally. Drop this once
     # arrow moves off chrono, or if the store moves to libduckdb-sys directly.
     { id = "RUSTSEC-2026-0543", reason = "transitive via duckdb -> arrow; unmaintained, not a vulnerability" },
+    # Through pgp 0.21 (signature verification). The server only verifies signatures with public
+    # keys: it never decrypts, signs or holds a secret, so the timing leaks below have nothing to leak.
+    # pgp 0.22 moves to fixed versions; drop these when it is adopted (it is newer than 14 days now).
+    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin attack: private-key timing; only public-key verification is done" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing on secret integers; only public data is processed" },
+    # curve25519-dalek 4.x selects the affected AVX-512 backend only when built with nightly; CI and
+    # releases build on stable, which uses the serial / AVX2 backends.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs a nightly build for 4.x; built on stable" },
 ]
 
 [licenses]

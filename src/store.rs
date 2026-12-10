@@ -11,6 +11,8 @@
 //! | `missing` | Archives the repository doesn't have, and when that was last checked |
 //! | `jobs` | The work queue (see [`crate::jobs`]): one row per key, with priority, lease and retry state |
 //! | `meta` | Small server state, such as when the last scheduled refresh ran |
+//! | `pgp_keys` | Signing keys fetched from the keyserver, by the issuer they were looked up by (or that it has none) |
+//! | `component_signers` | Which key signed each verified archive, so a revocation reaches it |
 //!
 //! Every list is read in index order with keyset cursors, never `OFFSET`.
 
@@ -112,6 +114,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts BIGINT NOT NULL DEFAULT 0,
     last_error VARCHAR
 );
+CREATE TABLE IF NOT EXISTS pgp_keys (
+    lookup VARCHAR PRIMARY KEY,
+    armored VARCHAR,
+    fetched_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS component_signers (
+    component_key VARCHAR PRIMARY KEY,
+    lookup VARCHAR NOT NULL,
+    fingerprint VARCHAR NOT NULL
+);
+CREATE INDEX IF NOT EXISTS component_signers_by_lookup ON component_signers (lookup);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
@@ -144,7 +157,8 @@ fn sql_limit(limit: usize) -> i64 {
 pub type NameCursor = (String, String);
 
 /// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
-/// it was first seen then, like its release, so its `createdDate` doesn't move.
+/// it was first seen then, like its release, so its `createdDate` doesn't move, and its last
+/// signature check unless it brings one.
 fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<ComponentRecord> {
     let previous: Option<String> = c
         .query_row(
@@ -155,7 +169,12 @@ fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<Compon
         .optional()?;
     let mut component = component.clone();
     if let Some(previous) = previous {
-        component.first_seen = decode_record(&previous)?.first_seen;
+        let previous = decode_record(&previous)?;
+        component.first_seen = previous.first_seen;
+        // The signature of the same file still holds until it is checked again.
+        if component.signature.is_none() {
+            component.signature = previous.signature;
+        }
     }
     Ok(component)
 }
@@ -796,6 +815,103 @@ impl Store {
         })
     }
 
+    // --- OpenPGP signatures (see crate::signatures) ---
+
+    /// A stored component, by key.
+    pub fn component(&self, key: &str) -> Result<Option<ComponentRecord>> {
+        self.with(|c| {
+            let record: Option<String> = c
+                .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            record.map(|r| decode_record(&r)).transpose()
+        })
+    }
+
+    /// Record the signature check of the stored component `key`, and which key signed it (`(lookup,
+    /// fingerprint)`, for a verified one). `false` if the component isn't stored.
+    pub fn set_signature(
+        &self,
+        key: &str,
+        record: &crate::signatures::SignatureRecord,
+        signer: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let stored: Option<String> = tx
+                .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(stored) = stored else {
+                return Ok(false);
+            };
+            let mut component = decode_record(&stored)?;
+            component.signature = Some(record.clone());
+            let json = serde_json::to_string(&component).map_err(|e| StoreError::Decode(e.to_string()))?;
+            tx.execute("UPDATE components SET record = $1 WHERE key = $2", params![json, key])?;
+            tx.execute("DELETE FROM component_signers WHERE component_key = $1", params![key])?;
+            if let Some((lookup, fingerprint)) = signer {
+                tx.execute(
+                    "INSERT INTO component_signers (component_key, lookup, fingerprint) VALUES ($1, $2, $3)",
+                    params![key, lookup, fingerprint],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// A cached key, by the issuer it was looked up by: the armored key (`None`: the keyserver didn't
+    /// have it) and when it was fetched.
+    pub fn cached_key(&self, lookup: &str) -> Result<Option<(Option<String>, Seconds)>> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT armored, fetched_at FROM pgp_keys WHERE lookup = $1",
+                params![lookup],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+    }
+
+    /// Cache a key fetched (or found missing) at `at`.
+    pub fn put_key(&self, lookup: &str, armored: Option<&str>, at: Seconds) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO pgp_keys (lookup, armored, fetched_at) VALUES ($1, $2, $3)
+                 ON CONFLICT (lookup) DO UPDATE SET armored = excluded.armored, fetched_at = excluded.fetched_at",
+                params![lookup, armored, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Cached keys fetched at or before `before` that some verified component was signed with.
+    pub fn stale_signing_keys(&self, before: Seconds) -> Result<Vec<String>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT k.lookup FROM pgp_keys k WHERE k.fetched_at <= $1
+                 AND EXISTS (SELECT 1 FROM component_signers s WHERE s.lookup = k.lookup) ORDER BY k.lookup",
+            )?
+            .query_map(params![before], |r| r.get(0))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// The components verified as signed by the key looked up as `lookup`: `(component key,
+    /// fingerprint)`.
+    pub fn components_signed_by(&self, lookup: &str) -> Result<Vec<(String, String)>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT component_key, fingerprint FROM component_signers WHERE lookup = $1 ORDER BY component_key",
+            )?
+            .query_map(params![lookup], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
     /// A value from `meta`.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         self.with(|c| {
@@ -945,6 +1061,7 @@ mod tests {
             spring_boot_version: None,
             error: None,
             sboms,
+            signature: None,
         };
         (record, contents)
     }

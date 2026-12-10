@@ -47,6 +47,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/.well-known/tea", get(well_known))
         .route("/healthz", get(healthz))
+        .route("/signature", get(signature))
         .nest(&format!("/v{TEA_VERSION}"), api.clone())
         .merge(api)
         .with_state(state)
@@ -420,6 +421,35 @@ async fn well_known(State(state): State<AppState>) -> ApiResult {
 async fn healthz(State(state): State<AppState>) -> ApiResult {
     state.resolver.store().call(crate::store::Store::healthy).await?;
     Ok("ok".into_response())
+}
+
+/// Not TEA: the OpenPGP signature checks of the archives a versioned PURL names, like pypi-tea's
+/// `/attestation`. `pending` until the check has run.
+async fn signature(State(state): State<AppState>, Query(params): Params) -> ApiResult {
+    let purl = params.get("purl").ok_or_else(|| ApiError::invalid("give a purl"))?;
+    let Some((release, components)) = resolve_purl(&state, purl).await? else {
+        return Err(ApiError::unknown());
+    };
+    let components: Vec<Value> = components
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "purl": c.purl,
+                "url": c.url,
+                "signature": c.signature.as_ref().map_or_else(
+                    || json!({"status": if c.url.is_some() { "pending" } else { "not_available" }}),
+                    |s| serde_json::to_value(s).unwrap_or(Value::Null),
+                ),
+            })
+        })
+        .collect();
+    json(&json!({
+        "product": release.product_purl,
+        "version": release.version,
+        "components": components,
+        "note": "verified means the file was signed by the key with that fingerprint; it does not mean the key belongs to the project",
+    }))
 }
 
 async fn discovery(State(state): State<AppState>, Query(params): Params) -> ApiResult {

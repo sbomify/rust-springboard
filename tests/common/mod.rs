@@ -242,6 +242,8 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         server_root_url: root.clone(),
         maven_repository_url: maven.map(|m| Url::parse(&format!("{}/maven2/", m.uri())).unwrap()),
         resolve_wait: Duration::from_secs(5),
+        // Never the real keyserver: a test that needs one serves its own.
+        keyserver_url: Url::parse("http://127.0.0.1:9/").unwrap(),
         ..Settings::default()
     };
     configure(&mut settings);
