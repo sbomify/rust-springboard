@@ -326,7 +326,7 @@ fn carry_over(c: &Connection, component: &ComponentRecord, at: Seconds) -> Resul
     component.first_seen = previous.first_seen;
     // The signature of the same file still holds until it is checked again.
     if component.signature.is_none() {
-        component.signature = previous.signature.clone();
+        component.signature.clone_from(&previous.signature);
     }
     let before = artifact_map(&previous.sboms);
     let after = artifact_map(&component.sboms);

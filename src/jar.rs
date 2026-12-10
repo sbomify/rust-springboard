@@ -161,7 +161,12 @@ where
     let mut scan = scan_members(archive, &entries, blobs).await?;
     let nested: Vec<&Entry> = entries
         .iter()
-        .filter(|e| NESTED_DIRS.iter().any(|d| e.name.starts_with(d)) && e.name.ends_with(".jar"))
+        .filter(|e| {
+            NESTED_DIRS.iter().any(|d| e.name.starts_with(d))
+                && std::path::Path::new(&e.name)
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("jar"))
+        })
         .collect();
     if nested.len() > MAX_NESTED_JARS {
         scan.skipped.push((

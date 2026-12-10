@@ -843,12 +843,12 @@ impl Resolver {
             summary.vulnerable += results.iter().filter(|(_, r)| !r.findings.is_empty()).count() as u64;
             summary.unreadable += results.iter().filter(|(_, r)| r.error.is_some()).count() as u64;
             let s = scanner.clone();
-            let scanned: Vec<String> = results.iter().map(|(sha, _)| sha.clone()).collect();
+            let batch_digests: Vec<String> = results.iter().map(|(sha, _)| sha.clone()).collect();
             self.0
                 .store
                 .call(move |st| st.save_osv_scans(&s, now(), &results))
                 .await?;
-            self.update_reports(scanned).await?;
+            self.update_reports(batch_digests).await?;
         }
         summary.pruned = self.0.store.call(Store::prune_osv_scans).await? as u64;
         if summary.scanned > 0 {

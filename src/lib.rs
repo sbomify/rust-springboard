@@ -50,6 +50,7 @@ pub mod store;
 pub mod tea;
 pub mod uuids;
 pub mod validate;
+pub mod validate_tv;
 pub mod zip;
 
 /// The TEA specification version this server implements.

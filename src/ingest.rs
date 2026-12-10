@@ -130,7 +130,7 @@ pub async fn maven(
                             component.sboms.push(record);
                         }
                         None => {
-                            tracing::info!(archive = %component.purl, file = %name, "sidecar is not an SBOM; skipped")
+                            tracing::info!(archive = %component.purl, file = %name, "sidecar is not an SBOM; skipped");
                         }
                     }
                 }

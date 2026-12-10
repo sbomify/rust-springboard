@@ -123,7 +123,6 @@ impl RepoAuth {
     }
 
     /// `request` with the credential, if `url` is under the repository base.
-    #[must_use]
     pub fn apply(&self, request: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
         if !self.covers(url) {
             return request;

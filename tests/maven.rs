@@ -577,7 +577,7 @@ async fn sidecar_sboms_published_beside_the_jar() {
     .await;
     let release = server.resolver.release(&exec).await.unwrap().unwrap();
     let exec_component = release.components.iter().find(|c| c.name.contains("exec")).unwrap();
-    assert!(exec_component.sboms.is_empty());
+    assert_eq!(exec_component.sboms, Vec::new());
 }
 
 /// A zip of `members`, each `(name, content, stored)`.

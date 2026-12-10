@@ -60,13 +60,16 @@ async fn catalog() -> (MockServer, common::TestServer) {
     .await;
     stored(&repo, &server, "billing", "2.2.0", spdx()).await;
     // Wait for the listing to catch up.
+    // Wait for the listing to have all three: the upkeep task may run between two saves.
     eventually("the listing", || async {
         get(&server, "/packages.md")
             .await
             .text()
             .await
             .unwrap()
-            .contains("orders")
+            .matches("](")
+            .count()
+            >= 3
     })
     .await;
     (repo, server)

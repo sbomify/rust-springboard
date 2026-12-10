@@ -79,18 +79,27 @@ Back up the database and the directory together. Both must be on persistent stor
 
 ### Schema validation
 
-Every stored SBOM is checked against the official schema of its format: CycloneDX JSON 1.4, 1.5 and 1.6, and SPDX JSON 2.2 and 2.3. The schemas are vendored under [`schemas/`](schemas/) with their licences. Other formats (CycloneDX XML, SPDX tag-value, RDF and SPDX 3) are stored unchecked. An invalid SBOM is still stored and served, since it may well be useful. The result is recorded with it, and shown:
+Every stored SBOM is checked against the official schema of its format: CycloneDX JSON 1.4, 1.5 and 1.6, SPDX JSON 2.2 and 2.3, and SPDX 3.0.1 (JSON-LD). The schemas are vendored under [`schemas/`](schemas/) with their licences. SPDX tag-value 2.2 and 2.3 has no schema, so it is checked against the specification's own rules (below). CycloneDX XML, SPDX RDF and SPDX 3.0.0 are stored unchecked. An invalid SBOM is still stored and served, since it may well be useful. The result is recorded with it, and shown:
 
 - **in TEA**, in the artifact format's `description`, for example `Conforms to the CycloneDX 1.6 JSON schema` or `Does not conform to the CycloneDX 1.6 JSON schema: /components/3/type: "widget" is not one of the allowed values`
 - **on the admin API**, at `GET /sboms/invalid`, which lists every invalid SBOM with its first error
 
-General JSON Schema validators load the whole document. An SBOM is untrusted input of any size, so validation is one more streaming pass over the stored file instead, checking each value against every schema branch that applies to it as it goes. Most keywords are checked this way, including `allOf` / `anyOf` / `oneOf`, `pattern`, `required` and `additionalProperties`, as well as `date-time` and `uri` formats and the SPDX licence list. Three things are not checked:
+General JSON Schema validators load the whole document. An SBOM is untrusted input of any size, so validation is one more streaming pass over the stored file instead, checking each value against every schema branch that applies to it as it goes. Most keywords are checked this way:
+- **Combinators and structure.** `allOf` / `anyOf` / `oneOf`, `if` / `then` / `else`, `pattern`, `required`, `additionalProperties` and draft 2020-12 `$ref`s with sibling keywords.
+- **Formats.** `date-time`, `uri`, `iri-reference` and `idn-email`, and the SPDX licence list.
+- **`uniqueItems`.** Each item is reduced to a 16-byte canonical hash as it streams by, so equal items are found without keeping them. Object key order doesn't matter, and `1` equals `1.0`.
+- **Unique `bom-ref`s.** CycloneDX requires every `bom-ref` to be unique in the document, a rule no schema keyword expresses. It is checked the same way.
+- **`unevaluatedProperties: false`** (SPDX 3) is approximated: a property is allowed if any subschema the object's schema reaches declares it. This never rejects a valid document, but it can miss a property that is allowed only by a branch the object doesn't take.
 
-- `uniqueItems`
-- the `iri-reference` and `idn-email` formats
-- rules that no schema keyword expresses, such as unique `bom-ref`s
+**SPDX tag-value** is checked line by line:
+- **Syntax.** Every line is `Tag: value` with a tag the specification defines, and every `<text>` block is closed.
+- **Document creation fields.** They are present and well-formed: version, `CC0-1.0`, `SPDXRef-DOCUMENT`, namespace, creators and date.
+- **Required fields.** Packages, files (including their SHA1), snippets, extracted licences and annotations each have theirs, including the 2.2-only ones.
+- **Values.** `SPDXRef-` identifiers are well-formed and unique, and dates, checksums, `Relationship` and `ExternalRef` lines are valid.
 
-No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents: all 110 valid CycloneDX documents and both SPDX examples pass, and 65 of the 66 invalid CycloneDX documents are rejected. The one that isn't has duplicate `bom-ref`s.
+No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents:
+- **CycloneDX.** All 66 invalid documents are rejected (the one that slipped through before has duplicate `bom-ref`s). Every valid document passes except one, `valid-formulation-1.5.json`, which gives two different workspaces the same `bom-ref` and so breaks the specification its suite is for.
+- **SPDX.** The JSON and tag-value examples for 2.2 and 2.3 pass. The 25 SPDX 3.0.1 examples of spdx/spdx-examples pass too; those were checked locally and aren't vendored, because that repository is GPL-3.0.
 
 ### Private repositories
 

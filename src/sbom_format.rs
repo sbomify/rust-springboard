@@ -96,7 +96,13 @@ pub fn inspect<R: Read>(prefix: &[u8], full: impl FnOnce() -> Option<R>) -> Opti
                 // serde_json does not skip a byte order mark.
                 reader.read_exact(&mut [0u8; 3]).ok()?;
             }
-            inspect_json(reader)
+            let mut inspection = inspect_json(reader)?;
+            // SPDX 3 names its version only in the JSON-LD context URL; 3.0.1 is the one whose schema
+            // is checked.
+            if inspection.detected.format == "SPDX/3.0" && text.contains("spdx.org/rdf/3.0.1/") {
+                "SPDX/3.0.1".clone_into(&mut inspection.detected.format);
+            }
+            Some(inspection)
         }
         b'<' => detect_xml(text).map(plain),
         _ => detect_spdx_tag_value(text).map(plain),
@@ -326,6 +332,12 @@ mod tests {
         assert_eq!(detect(br#"{"spdxVersion":"SPDX-2.3"}"#).unwrap().format, "SPDX/2.3");
         assert_eq!(
             detect(br#"{"@context":"https://spdx.org/rdf/3.0.1/spdx-context.jsonld","@graph":[]}"#)
+                .unwrap()
+                .format,
+            "SPDX/3.0.1"
+        );
+        assert_eq!(
+            detect(br#"{"@context":"https://spdx.org/rdf/3.0.0/spdx-context.jsonld","@graph":[]}"#)
                 .unwrap()
                 .format,
             "SPDX/3.0"
