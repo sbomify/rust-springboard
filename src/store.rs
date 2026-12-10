@@ -116,6 +116,23 @@ fn sql_limit(limit: usize) -> i64 {
 /// Keyset cursor of a list ordered by `(name, uuid)`.
 pub type NameCursor = (String, String);
 
+/// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
+/// it was first seen then, like its release, so its `createdDate` doesn't move.
+fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<ComponentRecord> {
+    let previous: Option<String> = c
+        .query_row(
+            "SELECT record FROM components WHERE key = $1",
+            params![component.key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut component = component.clone();
+    if let Some(previous) = previous {
+        component.first_seen = decode_record(&previous)?.first_seen;
+    }
+    Ok(component)
+}
+
 impl Store {
     /// Open (or create) the database at `path`, with SBOM content under `sbom_dir`.
     pub fn open(path: &Path, sbom_dir: &Path) -> Result<Self> {
@@ -174,7 +191,6 @@ impl Store {
         component: &ComponentRecord,
         contents: Vec<(Uuid, StagedBlob)>,
     ) -> Result<()> {
-        let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
         let version = &component.version;
         let product_uuid = uuids::product(product_purl);
         let release_uuid = uuids::product_release(product_purl, version);
@@ -196,6 +212,8 @@ impl Store {
                 params![product_purl, version],
                 |r| r.get(0),
             )?;
+            let component = &keep_first_seen(&tx, component)?;
+            let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute(
                 "INSERT INTO components (key, release_pos, name, uuid, record) VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (key) DO UPDATE SET name = excluded.name, record = excluded.record",
@@ -631,6 +649,17 @@ mod tests {
         // Its file is deleted; the one still referenced stays.
         assert!(!store.blobs.contains(&digest(&contents[1].1)).unwrap());
         assert!(store.blobs.contains(&digest(&contents2[0].1)).unwrap());
+        // Stored again later: still first seen when it was first stored.
+        let mut c3 = c2.clone();
+        c3.first_seen = 999;
+        let (_, contents3) = component("k1", "app-1.0.jar", "1.0", 1);
+        store
+            .save_component("pkg:maven/g/app", "g:app", &c3, stage(&store, &contents3))
+            .unwrap();
+        assert_eq!(
+            store.release_of_component("k1").unwrap().unwrap().components[0].first_seen,
+            200
+        );
         assert_eq!(
             store
                 .release("pkg:maven/g/app", "1.0")
