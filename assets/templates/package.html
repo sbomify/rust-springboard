@@ -110,6 +110,11 @@
             <h3>{{ component.name }}</h3>
             {% if component.signature and component.signature.status == "verified" %}
             <span class="tag tag-success" title="Signed by key {{ component.signature.fingerprint }}">{{ check_icon }} Signed</span>
+            {% if component.signature.trust == "trusted" %}
+            <span class="tag tag-success" title="The key is on the trusted list for this groupId">{{ check_icon }} Trusted key</span>
+            {% elif component.signature.trust == "untrusted" %}
+            <span class="tag tag-warning" title="This groupId has a trusted-key list and the signing key is not on it">Key not on the trusted list</span>
+            {% endif %}
             {% elif component.signature and component.signature.status == "failed" %}
             <span class="tag tag-danger" title="{{ component.signature.reason or 'Verification failed' }}">{{ cross_icon }} Signature failed</span>
             {% endif %}
@@ -118,6 +123,12 @@
           <div class="wheel-meta">
             <span>Key: <b class="mono">{{ component.signature.fingerprint }}</b></span>
             {% for uid in component.signature.user_ids %}<span>{{ uid }}</span>{% endfor %}
+          </div>
+          {% endif %}
+          {% if component.signature and (component.signature.pom or component.signature.files) %}
+          <div class="wheel-meta">
+            {% if component.signature.pom %}<span>POM: <b>{{ component.signature.pom | replace("_", " ") }}</b></span>{% endif %}
+            {% for name, status in component.signature.files | items %}<span>{{ name }}: <b>{{ status | replace("_", " ") }}</b></span>{% endfor %}
           </div>
           {% endif %}
         </div>

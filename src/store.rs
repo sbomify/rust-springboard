@@ -28,7 +28,9 @@ use uuid::Uuid;
 
 use crate::blobs::{BlobError, BlobStore, StagedBlob};
 use crate::jobs::{self, Job, NewJob, PriorityDepth, QueueStatus};
-use crate::models::{ComponentRecord, Entity, EntityKind, ReleaseRecord, Seconds};
+use crate::models::{
+    CollectionRevision, ComponentRecord, Entity, EntityKind, ReleaseRecord, ReleaseSnapshot, SbomRecord, Seconds,
+};
 use crate::uuids;
 
 /// A storage failure.
@@ -89,6 +91,8 @@ CREATE TABLE IF NOT EXISTS sboms (
     validation_error VARCHAR
 );
 CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);
+-- 'bom' or 'vulnerabilities' (models::ArtifactKind); only SBOMs are scanned, listed and counted.
+ALTER TABLE sboms ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'bom';
 CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);
 CREATE TABLE IF NOT EXISTS entities (
     uuid VARCHAR PRIMARY KEY,
@@ -188,22 +192,55 @@ CREATE TABLE IF NOT EXISTS usage_recent (
     id BIGINT PRIMARY KEY DEFAULT nextval('usage_recent_id'),
     entry VARCHAR NOT NULL
 );
+-- Collection history: a collection as it was before each change, by owner (the product or
+-- component release UUID) and version; and the release-level revision of product collections.
+CREATE TABLE IF NOT EXISTS collection_history (
+    owner VARCHAR NOT NULL,
+    version BIGINT NOT NULL,
+    record VARCHAR NOT NULL,
+    PRIMARY KEY (owner, version)
+);
+CREATE TABLE IF NOT EXISTS release_collections (
+    release_uuid VARCHAR PRIMARY KEY,
+    record VARCHAR NOT NULL
+);
+-- Earlier versions of artifacts whose content changed (or that were removed): their SBOM files stay
+-- on disk while a row here names them.
+CREATE TABLE IF NOT EXISTS artifact_history (
+    uuid VARCHAR NOT NULL,
+    version BIGINT NOT NULL,
+    component_key VARCHAR NOT NULL,
+    blob VARCHAR NOT NULL,
+    record VARCHAR NOT NULL,
+    PRIMARY KEY (uuid, version)
+);
+CREATE INDEX IF NOT EXISTS artifact_history_by_blob ON artifact_history (blob);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
 );
 ";
 
-/// The database and the SBOM blob store. Cheap to clone; one connection, serialised by a mutex. Use
+/// The database and the SBOM blob store. Cheap to clone. Writes go through one connection, serialised
+/// by a mutex; reads through a few more connections to the same database ([`READERS`]), so they
+/// don't wait for a write. Use
 /// [`Store::call`] from async code.
 #[derive(Clone)]
 pub struct Store {
+    /// The one connection that writes.
     conn: Arc<Mutex<Connection>>,
+    /// Connections that only read, to the same database: reads go ahead while a write runs.
+    readers: Arc<Vec<Mutex<Connection>>>,
+    /// Where the next read starts looking for a free reader.
+    next_reader: Arc<std::sync::atomic::AtomicUsize>,
     blobs: BlobStore,
     /// Bumped by every write that changes what a page shows, so the listing and sitemap know to
     /// catch up (see [`Store::changes`]).
     changes: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// Reader connections, besides the writer.
+pub const READERS: usize = 4;
 
 /// Unix seconds now.
 #[must_use]
@@ -225,24 +262,146 @@ pub type NameCursor = (String, String);
 /// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
 /// it was first seen then, like its release, so its `createdDate` doesn't move, and its last
 /// signature check unless it brings one.
-fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<ComponentRecord> {
+fn previous_component(c: &Connection, key: &str) -> Result<Option<ComponentRecord>> {
     let previous: Option<String> = c
-        .query_row(
-            "SELECT record FROM components WHERE key = $1",
-            params![component.key],
-            |r| r.get(0),
-        )
+        .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
+            r.get(0)
+        })
         .optional()?;
+    previous.map(|p| decode_record(&p)).transpose()
+}
+
+/// Artifact UUID to content digest.
+fn artifact_map(sboms: &[SbomRecord]) -> HashMap<Uuid, &str> {
+    sboms.iter().map(|s| (s.uuid, s.sha256.as_str())).collect()
+}
+
+/// `reason`, or `VEX_UPDATED` when the only artifacts that changed are vulnerability reports.
+fn vex_or(reason: &'static str, before: &[SbomRecord], after: &[SbomRecord]) -> &'static str {
+    let changed = |a: &[SbomRecord], b: &[SbomRecord]| {
+        a.iter()
+            .filter(|s| !b.iter().any(|t| t.uuid == s.uuid && t.sha256 == s.sha256))
+            .all(|s| !s.kind.is_bom())
+    };
+    if changed(before, after) && changed(after, before) {
+        "VEX_UPDATED"
+    } else {
+        reason
+    }
+}
+
+/// Why a set of artifacts became another, as a TEA update reason; `None` if it didn't change.
+fn change_reason(before: &HashMap<Uuid, &str>, after: &HashMap<Uuid, &str>) -> Option<&'static str> {
+    if before == after {
+        return None;
+    }
+    let (old, new): (HashSet<_>, HashSet<_>) = (before.keys().collect(), after.keys().collect());
+    Some(if old == new {
+        "ARTIFACT_UPDATED"
+    } else if old.is_subset(&new) && old.iter().all(|u| before[*u] == after[*u]) {
+        "ARTIFACT_ADDED"
+    } else if new.is_subset(&old) && new.iter().all(|u| before[*u] == after[*u]) {
+        "ARTIFACT_REMOVED"
+    } else {
+        "ARTIFACT_UPDATED"
+    })
+}
+
+/// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
+/// it was first seen then, like its release, so its `createdDate` doesn't move, and its last
+/// signature check unless it brings one. When its SBOMs changed, its collection gets a new version
+/// (the old one kept in `collection_history`), and each SBOM whose content changed, or that is gone,
+/// keeps its earlier version in `artifact_history`, so older collections stay complete.
+fn carry_over(c: &Connection, component: &ComponentRecord, at: Seconds) -> Result<ComponentRecord> {
     let mut component = component.clone();
-    if let Some(previous) = previous {
-        let previous = decode_record(&previous)?;
-        component.first_seen = previous.first_seen;
-        // The signature of the same file still holds until it is checked again.
-        if component.signature.is_none() {
-            component.signature = previous.signature;
+    let Some(previous) = previous_component(c, &component.key)? else {
+        return Ok(component);
+    };
+    // The vulnerability report is derived: a re-read of the archive keeps it until the next scan.
+    if component.sboms.iter().all(|s| s.kind.is_bom()) {
+        component
+            .sboms
+            .extend(previous.sboms.iter().filter(|s| !s.kind.is_bom()).cloned());
+    }
+    component.first_seen = previous.first_seen;
+    // The signature of the same file still holds until it is checked again.
+    if component.signature.is_none() {
+        component.signature.clone_from(&previous.signature);
+    }
+    let before = artifact_map(&previous.sboms);
+    let after = artifact_map(&component.sboms);
+    let Some(reason) = change_reason(&before, &after).map(|r| vex_or(r, &previous.sboms, &component.sboms)) else {
+        // Unchanged: same versions.
+        component.collection = previous.collection.clone();
+        for s in &mut component.sboms {
+            if let Some(p) = previous.sboms.iter().find(|p| p.uuid == s.uuid) {
+                s.version = p.version;
+                s.created = p.created;
+            }
+        }
+        return Ok(component);
+    };
+    let owner = uuids::component_release(&component.key).to_string();
+    let json = serde_json::to_string(&previous).map_err(|e| StoreError::Decode(e.to_string()))?;
+    c.execute(
+        "INSERT INTO collection_history (owner, version, record) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        params![
+            owner,
+            i64::try_from(previous.collection.version).unwrap_or(i64::MAX),
+            json
+        ],
+    )?;
+    component.collection = previous.collection.next(at, reason);
+    for p in &previous.sboms {
+        let kept = after.get(&p.uuid).is_some_and(|sha| *sha == p.sha256);
+        if !kept {
+            let json = serde_json::to_string(p).map_err(|e| StoreError::Decode(e.to_string()))?;
+            c.execute(
+                "INSERT INTO artifact_history (uuid, version, component_key, blob, record) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT DO NOTHING",
+                params![
+                    p.uuid.to_string(),
+                    i64::try_from(p.version).unwrap_or(i64::MAX),
+                    component.key,
+                    p.sha256,
+                    json
+                ],
+            )?;
+        }
+    }
+    for s in &mut component.sboms {
+        let last: Option<i64> = c.query_row(
+            "SELECT max(version) FROM artifact_history WHERE uuid = $1",
+            params![s.uuid.to_string()],
+            |r| r.get(0),
+        )?;
+        match previous.sboms.iter().find(|p| p.uuid == s.uuid) {
+            Some(p) if p.sha256 == s.sha256 => {
+                s.version = p.version;
+                s.created = p.created;
+            }
+            _ => {
+                s.version = last.map_or(1, |v| u64::try_from(v).unwrap_or(0) + 1);
+                s.created = (s.version > 1).then_some(at);
+            }
         }
     }
     Ok(component)
+}
+
+/// The release-level collection revision of the release at `uuid`.
+fn release_collection(c: &Connection, release_uuid: &str) -> Result<CollectionRevision> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT record FROM release_collections WHERE release_uuid = $1",
+            params![release_uuid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match json {
+        Some(j) => serde_json::from_str(&j).map_err(|e| StoreError::Decode(e.to_string())),
+        None => Ok(CollectionRevision::initial()),
+    }
 }
 
 /// One release in the package listing.
@@ -297,13 +456,8 @@ const UPSERT_JOB: &str = "INSERT INTO jobs (key, kind, purl, priority, enqueued_
          priority = least(jobs.priority, excluded.priority)";
 
 fn upsert_job(c: &Connection, job: &NewJob, priority: i64, at: Seconds) -> Result<()> {
-    c.prepare_cached(UPSERT_JOB)?.execute(params![
-        job.key,
-        job.kind.as_str(),
-        job.coords.archive_purl(),
-        priority,
-        at
-    ])?;
+    c.prepare_cached(UPSERT_JOB)?
+        .execute(params![job.key, job.kind.as_str(), job.subject.stored(), priority, at])?;
     Ok(())
 }
 
@@ -357,7 +511,7 @@ fn contribution(c: &Connection, product_purl: &str, version: &str) -> Result<(To
         let component = decode_record(&json)?;
         add(
             "components",
-            if component.sboms.is_empty() {
+            if component.boms().next().is_none() {
                 "without_sbom"
             } else {
                 "with_sbom"
@@ -366,7 +520,7 @@ fn contribution(c: &Connection, product_purl: &str, version: &str) -> Result<(To
         if let Some(sig) = &component.signature {
             add("signature", sig.jar.name());
         }
-        for s in &component.sboms {
+        for s in component.boms() {
             has_sbom = true;
             add("sbom_format", &s.format);
             add(
@@ -438,8 +592,13 @@ impl Store {
 
     fn init(conn: Connection, blobs: BlobStore) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        let readers = (0..READERS)
+            .map(|_| conn.try_clone().map(Mutex::new))
+            .collect::<duckdb::Result<Vec<_>>>()?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(readers),
+            next_reader: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             blobs,
             // Not zero: whatever is stored when the server starts counts as a change.
             changes: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -458,6 +617,22 @@ impl Store {
         f(&mut conn)
     }
 
+    /// Run a read on one of the reader connections: a free one if there is, else wait for the next.
+    /// Reads never wait for the writer: each sees the last committed state.
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let n = self.readers.len();
+        let start = self.next_reader.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for i in 0..n {
+            if let Ok(conn) = self.readers[(start + i) % n].try_lock() {
+                return f(&conn);
+            }
+        }
+        let conn = self.readers[start % n]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&conn)
+    }
+
     /// Run `f` against the store on the blocking thread pool.
     pub async fn call<T: Send + 'static>(&self, f: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
         let store = self.clone();
@@ -468,7 +643,7 @@ impl Store {
 
     /// Whether the database answers.
     pub fn healthy(&self) -> Result<()> {
-        self.with(|c| Ok(c.query_row("SELECT 1", [], |_| Ok(()))?))
+        self.read(|c| Ok(c.query_row("SELECT 1", [], |_| Ok(()))?))
     }
 
     /// Store one component of a release, with the content of its SBOMs (by artifact UUID), in one
@@ -509,7 +684,55 @@ impl Store {
                 params![product_purl, version],
                 |r| r.get(0),
             )?;
-            let component = &keep_first_seen(&tx, component)?;
+            let at = now();
+            // The release's artifacts before this save, to tell whether its collection changes.
+            let release_components: Vec<ComponentRecord> = tx
+                .prepare("SELECT record FROM components WHERE release_pos = $1 ORDER BY pos")?
+                .query_map(params![release_pos], |r| r.get::<_, String>(0))?
+                .map(|json| decode_record(&json?))
+                .collect::<Result<_>>()?;
+            let component = &carry_over(&tx, component, at)?;
+            let release_before: HashMap<Uuid, &str> = release_components
+                .iter()
+                .flat_map(|c| c.sboms.iter().map(|s| (s.uuid, s.sha256.as_str())))
+                .collect();
+            let release_after: HashMap<Uuid, &str> = release_components
+                .iter()
+                .filter(|c| c.key != component.key)
+                .flat_map(|c| c.sboms.iter())
+                .chain(component.sboms.iter())
+                .map(|s| (s.uuid, s.sha256.as_str()))
+                .collect();
+            let all_before: Vec<SbomRecord> = release_components.iter().flat_map(|c| c.sboms.clone()).collect();
+            let all_after: Vec<SbomRecord> = release_components
+                .iter()
+                .filter(|c| c.key != component.key)
+                .flat_map(|c| c.sboms.clone())
+                .chain(component.sboms.iter().cloned())
+                .collect();
+            if !release_components.is_empty()
+                && let Some(reason) =
+                    change_reason(&release_before, &release_after).map(|r| vex_or(r, &all_before, &all_after))
+            {
+                let owner = release_uuid.to_string();
+                let current = release_collection(&tx, &owner)?;
+                let snapshot = ReleaseSnapshot {
+                    collection: current.clone(),
+                    components: release_components.clone(),
+                };
+                let json = serde_json::to_string(&snapshot).map_err(|e| StoreError::Decode(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO collection_history (owner, version, record) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    params![owner, i64::try_from(current.version).unwrap_or(i64::MAX), json],
+                )?;
+                let next = serde_json::to_string(&current.next(at, reason))
+                    .map_err(|e| StoreError::Decode(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO release_collections (release_uuid, record) VALUES ($1, $2)
+                     ON CONFLICT (release_uuid) DO UPDATE SET record = excluded.record",
+                    params![owner, next],
+                )?;
+            }
             let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute(
                 "INSERT INTO components (key, release_pos, name, uuid, record) VALUES ($1, $2, $3, $4, $5)
@@ -563,16 +786,22 @@ impl Store {
                     ])?;
                 }
                 let mut sbom = tx.prepare(
-                    "INSERT INTO sboms (uuid, component_key, media_type, blob, path, format, valid, validation_error)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    "INSERT INTO sboms (uuid, component_key, media_type, blob, path, format, valid, validation_error, kind)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 )?;
                 for s in &component.sboms {
                     let uuid = s.uuid.to_string();
-                    let Some(blob) = staged.remove(&s.uuid) else {
-                        return Err(StoreError::Decode(format!("no content for SBOM {}", s.path)));
+                    // Content arrives staged, unless it is stored already (a vulnerability report
+                    // carried over from the last save).
+                    let sha256 = match staged.remove(&s.uuid) {
+                        Some(blob) => {
+                            let sha256 = blob.sha256.clone();
+                            blob_store.persist(blob)?;
+                            sha256
+                        }
+                        None if blob_store.contains(&s.sha256)? => s.sha256.clone(),
+                        None => return Err(StoreError::Decode(format!("no content for SBOM {}", s.path))),
                     };
-                    let sha256 = blob.sha256.clone();
-                    blob_store.persist(blob)?;
                     sbom.execute(params![
                         uuid,
                         component.key,
@@ -581,7 +810,8 @@ impl Store {
                         s.path,
                         s.format,
                         s.valid,
-                        s.validation_error
+                        s.validation_error,
+                        s.kind.as_str()
                     ])?;
                     entity.execute(params![
                         uuid,
@@ -616,7 +846,7 @@ impl Store {
 
     /// Whether `key` was found missing at or after `since`.
     pub fn missing_since(&self, key: &str, since: Seconds) -> Result<bool> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT 1 FROM missing WHERE key = $1 AND checked_at >= $2",
                 params![key, since],
@@ -629,7 +859,7 @@ impl Store {
 
     /// What a UUID names.
     pub fn entity(&self, uuid: &Uuid) -> Result<Option<Entity>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT kind, product_purl, version, component_key FROM entities WHERE uuid = $1",
                 params![uuid.to_string()],
@@ -655,7 +885,7 @@ impl Store {
 
     /// The product's display name, if it is stored.
     pub fn product_name(&self, purl: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.query_row("SELECT name FROM products WHERE purl = $1", params![purl], |r| r.get(0))
                     .optional()?,
@@ -672,7 +902,8 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((product_purl, product_name, version, first_seen)) = head else {
+        let Some((product_purl, product_name, version, first_seen)): Option<(String, String, String, Seconds)> = head
+        else {
             return Ok(None);
         };
         let mut stmt = c.prepare_cached("SELECT record FROM components WHERE release_pos = $1 ORDER BY pos")?;
@@ -680,18 +911,20 @@ impl Store {
             .query_map(params![pos], |r| r.get::<_, String>(0))?
             .map(|json| decode_record(&json?))
             .collect::<Result<Vec<_>>>()?;
+        let collection = release_collection(c, &uuids::product_release(&product_purl, &version).to_string())?;
         Ok(Some(ReleaseRecord {
             product_purl,
             product_name,
             version,
             first_seen,
             components,
+            collection,
         }))
     }
 
     /// A stored release.
     pub fn release(&self, product_purl: &str, version: &str) -> Result<Option<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let pos: Option<i64> = c
                 .query_row(
                     "SELECT pos FROM releases WHERE product_purl = $1 AND version = $2",
@@ -708,7 +941,7 @@ impl Store {
 
     /// The release a component belongs to, by component key.
     pub fn release_of_component(&self, key: &str) -> Result<Option<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let pos: Option<i64> = c
                 .query_row("SELECT release_pos FROM components WHERE key = $1", params![key], |r| {
                     r.get(0)
@@ -723,7 +956,7 @@ impl Store {
 
     /// Every release of a product, in the order they were stored.
     pub fn releases_of(&self, product_purl: &str) -> Result<Vec<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let positions: Vec<i64> = c
                 .prepare_cached("SELECT pos FROM releases WHERE product_purl = $1 ORDER BY pos")?
                 .query_map(params![product_purl], |r| r.get(0))?
@@ -744,7 +977,7 @@ impl Store {
             "SELECT purl, name, uuid FROM products WHERE $1 IS NULL OR (name, uuid) > ($1, $2)
              ORDER BY name, uuid LIMIT $3"
         };
-        self.with(|c| {
+        self.read(|c| {
             let (name, uuid) = after.map_or((None, None), |(n, u)| (Some(n.as_str()), Some(u.as_str())));
             Ok(c.prepare_cached(sql)?
                 .query_map(params![name, uuid, sql_limit(limit)], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -759,7 +992,7 @@ impl Store {
         } else {
             "SELECT pos FROM releases WHERE $1 IS NULL OR pos > $1 ORDER BY pos LIMIT $2"
         };
-        self.with(|c| {
+        self.read(|c| {
             let positions: Vec<i64> = c
                 .prepare_cached(sql)?
                 .query_map(params![after, sql_limit(limit)], |r| r.get(0))?
@@ -942,7 +1175,7 @@ impl Store {
 
     /// Queue depth at `at`.
     pub fn queue_status(&self, at: Seconds) -> Result<QueueStatus> {
-        self.with(|c| {
+        self.read(|c| {
             let priorities: Vec<PriorityDepth> = c
                 .prepare_cached("SELECT priority, count(*) FROM jobs GROUP BY priority ORDER BY priority")?
                 .query_map([], |r| {
@@ -972,7 +1205,7 @@ impl Store {
     /// (`maven:<g>:<a>::<classifier>:<type>`) per product and classifier/type, in order, at most
     /// `limit` (all with `None`).
     pub fn maven_archive_kinds(&self, limit: Option<usize>) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT DISTINCT concat_ws(':', s[1], s[2], s[3], '', s[5], s[6]) AS k FROM (
                      SELECT string_split(key, ':') AS s FROM components WHERE key LIKE 'maven:%'
@@ -985,7 +1218,7 @@ impl Store {
 
     /// The component keys of every stored Maven archive, in order.
     pub fn maven_component_keys(&self) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT key FROM components WHERE key LIKE 'maven:%' ORDER BY key")?
                     .query_map([], |r| r.get(0))?
@@ -998,7 +1231,7 @@ impl Store {
 
     /// A stored component, by key.
     pub fn component(&self, key: &str) -> Result<Option<ComponentRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let record: Option<String> = c
                 .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
                     r.get(0)
@@ -1062,7 +1295,7 @@ impl Store {
     /// A cached key, by the issuer it was looked up by: the armored key (`None`: the keyserver didn't
     /// have it) and when it was fetched.
     pub fn cached_key(&self, lookup: &str) -> Result<Option<(Option<String>, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT armored, fetched_at FROM pgp_keys WHERE lookup = $1",
                 params![lookup],
@@ -1086,7 +1319,7 @@ impl Store {
 
     /// Cached keys fetched at or before `before` that some verified component was signed with.
     pub fn stale_signing_keys(&self, before: Seconds) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT k.lookup FROM pgp_keys k WHERE k.fetched_at <= $1
                  AND EXISTS (SELECT 1 FROM component_signers s WHERE s.lookup = k.lookup) ORDER BY k.lookup",
@@ -1099,7 +1332,7 @@ impl Store {
     /// The components verified as signed by the key looked up as `lookup`: `(component key,
     /// fingerprint)`.
     pub fn components_signed_by(&self, lookup: &str) -> Result<Vec<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT component_key, fingerprint FROM component_signers WHERE lookup = $1 ORDER BY component_key",
             )?
@@ -1113,10 +1346,10 @@ impl Store {
     /// Stored SBOMs never scanned, or last scanned before `cutoff`: `(sha256, media type)`, at most
     /// `limit`, never scanned first.
     pub fn sboms_due_for_scan(&self, cutoff: Seconds, limit: Option<usize>) -> Result<Vec<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT s.blob, any_value(s.media_type) FROM sboms s LEFT JOIN osv_scans o ON o.sha256 = s.blob
-                 WHERE o.sha256 IS NULL OR o.scanned_at < $1
+                 WHERE s.kind = 'bom' AND (o.sha256 IS NULL OR o.scanned_at < $1)
                  GROUP BY s.blob ORDER BY min(coalesce(o.scanned_at, 0)), s.blob LIMIT $2",
             )?
             .query_map(params![cutoff, limit.map_or(i64::MAX, sql_limit)], |r| {
@@ -1166,6 +1399,21 @@ impl Store {
         })
     }
 
+    /// The components (keys) with an SBOM whose content is one of `sha256s`.
+    pub fn components_with_sboms(&self, sha256s: &[String]) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt =
+                c.prepare_cached("SELECT DISTINCT component_key FROM sboms WHERE blob = $1 AND kind = 'bom'")?;
+            let mut keys = std::collections::BTreeSet::new();
+            for sha in sha256s {
+                for key in stmt.query_map(params![sha], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
+            }
+            Ok(keys.into_iter().collect())
+        })
+    }
+
     /// Drop the scans of SBOMs no longer stored. Returns how many.
     pub fn prune_osv_scans(&self) -> Result<usize> {
         self.with(|c| Ok(c.execute("DELETE FROM osv_scans WHERE sha256 NOT IN (SELECT blob FROM sboms)", [])?))
@@ -1174,7 +1422,7 @@ impl Store {
     /// The latest scans of these SBOMs, by SHA-256. An SBOM never scanned has no entry.
     pub fn osv_scans(&self, sha256s: &[String]) -> Result<HashMap<String, crate::osv::StoredScan>> {
         use std::io::Read as _;
-        self.with(|c| {
+        self.read(|c| {
             let mut stmt =
                 c.prepare_cached("SELECT scanned_at, scanner, error, findings FROM osv_scans WHERE sha256 = $1")?;
             let mut out = HashMap::new();
@@ -1230,8 +1478,7 @@ impl Store {
                      FROM releases r
                      JOIN products p ON p.purl = r.product_purl
                      JOIN components c ON c.release_pos = r.pos
-                     JOIN sboms s ON s.component_key = c.key
-                     WHERE r.product_purl LIKE 'pkg:maven/%'
+                     JOIN sboms s ON s.component_key = c.key AND s.kind = 'bom'
                      GROUP BY r.pos, r.product_purl, r.version, p.name
                  )
                  SELECT '', row_number() OVER (ORDER BY name, rpos), product_purl, version, name,
@@ -1251,7 +1498,7 @@ impl Store {
 
     /// How many releases the listing of `family` (`""`: all) has.
     pub fn listing_count(&self, family: &str) -> Result<u64> {
-        self.with(|c| {
+        self.read(|c| {
             let n: i64 = c
                 .prepare_cached("SELECT count(*) FROM listing WHERE family = $1")?
                 .query_row(params![family], |r| r.get(0))?;
@@ -1261,7 +1508,7 @@ impl Store {
 
     /// The listing's families with at least one release, besides `""`.
     pub fn listing_families(&self) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT DISTINCT family FROM listing WHERE family <> '' ORDER BY family")?
                     .query_map([], |r| r.get(0))?
@@ -1276,7 +1523,7 @@ impl Store {
             i64::try_from(first).unwrap_or(i64::MAX),
             i64::try_from(last).unwrap_or(i64::MAX),
         );
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT product_purl, version, name, formats FROM listing
                  WHERE family = $1 AND pos BETWEEN $2 AND $3 ORDER BY pos",
@@ -1313,14 +1560,13 @@ impl Store {
                      SELECT r.pos AS rpos, r.product_purl, r.version,
                             string_agg(c.record, '|' ORDER BY c.pos) AS records
                      FROM releases r JOIN components c ON c.release_pos = r.pos
-                     WHERE r.product_purl LIKE 'pkg:maven/%'
                      GROUP BY r.pos, r.product_purl, r.version
                  ), scans AS (
                      SELECT c.release_pos AS rpos,
                             count(*) AS sboms,
                             string_agg(coalesce(o.error, '') || ':' || coalesce(md5(o.findings), '-'), '|'
                                        ORDER BY s.uuid) AS found
-                     FROM components c JOIN sboms s ON s.component_key = c.key
+                     FROM components c JOIN sboms s ON s.component_key = c.key AND s.kind = 'bom'
                      LEFT JOIN osv_scans o ON o.sha256 = s.blob
                      GROUP BY c.release_pos
                  )
@@ -1362,7 +1608,7 @@ impl Store {
 
     /// The sitemap's shards and the newest `lastmod` in each.
     pub fn sitemap_shards(&self) -> Result<Vec<(i64, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT shard, max(lastmod) FROM sitemap GROUP BY shard ORDER BY shard")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1373,7 +1619,7 @@ impl Store {
 
     /// The pages of one sitemap shard: `(product purl, version, lastmod)`, in a stable order.
     pub fn sitemap_shard(&self, shard: i64) -> Result<Vec<(String, String, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT product_purl, version, lastmod FROM sitemap WHERE shard = $1 ORDER BY product_purl, version",
             )?
@@ -1384,14 +1630,14 @@ impl Store {
 
     /// Whether a job with this key is queued.
     pub fn is_queued(&self, key: &str) -> Result<bool> {
-        self.with(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
+        self.read(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
     }
 
     // --- stats (see crate::stats) ---
 
     /// Every non-zero running total: `(kind, key, n)`.
     pub fn counters(&self) -> Result<Vec<(String, String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT kind, key, n FROM counters WHERE n <> 0 ORDER BY kind, key")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1402,7 +1648,7 @@ impl Store {
 
     /// Daily counts from `since` on: `(day, kind, key, n)`.
     pub fn daily_counters(&self, since: Seconds) -> Result<Vec<(Seconds, String, String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT day, kind, key, n FROM daily_counters WHERE day >= $1 AND n <> 0 ORDER BY day, kind, key",
             )?
@@ -1473,7 +1719,7 @@ impl Store {
 
     /// The `limit` largest usage counts of `kind`: `(key, count)`.
     pub fn usage_top(&self, kind: &str, limit: usize) -> Result<Vec<(String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT key, count FROM usage_counts WHERE kind = $1 ORDER BY count DESC, key LIMIT $2",
             )?
@@ -1484,7 +1730,7 @@ impl Store {
 
     /// The sum of the usage counts of `kind`.
     pub fn usage_total(&self, kind: &str) -> Result<i64> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT coalesce(sum(count), 0) FROM usage_counts WHERE kind = $1")?
                     .query_row(params![kind], |r| r.get(0))?,
@@ -1494,7 +1740,7 @@ impl Store {
 
     /// Queries per day from `since` on.
     pub fn usage_daily(&self, since: Seconds) -> Result<Vec<(Seconds, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT day, queries FROM usage_daily WHERE day >= $1 ORDER BY day")?
                     .query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1505,7 +1751,7 @@ impl Store {
 
     /// The newest recent queries (JSON), newest first.
     pub fn usage_recent(&self, limit: usize) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT entry FROM usage_recent ORDER BY id DESC LIMIT $1")?
                     .query_map(params![sql_limit(limit)], |r| r.get(0))?
@@ -1514,9 +1760,44 @@ impl Store {
         })
     }
 
+    // --- collection and artifact history ---
+
+    /// Earlier collections of the product or component release `owner` (its UUID), oldest first:
+    /// `(version, record JSON)`.
+    pub fn collection_history(&self, owner: &Uuid) -> Result<Vec<(u64, String)>> {
+        self.read(|c| {
+            Ok(
+                c.prepare_cached("SELECT version, record FROM collection_history WHERE owner = $1 ORDER BY version")?
+                    .query_map(params![owner.to_string()], |r| {
+                        Ok((u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0), r.get(1)?))
+                    })?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// An earlier version of an artifact: its component key and SBOM record.
+    pub fn artifact_revision(&self, uuid: &Uuid, version: u64) -> Result<Option<(String, SbomRecord)>> {
+        self.read(|c| {
+            let row: Option<(String, String)> = c
+                .query_row(
+                    "SELECT component_key, record FROM artifact_history WHERE uuid = $1 AND version = $2",
+                    params![uuid.to_string(), i64::try_from(version).unwrap_or(i64::MAX)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(key, json)| {
+                serde_json::from_str(&json)
+                    .map(|s| (key, s))
+                    .map_err(|e| StoreError::Decode(e.to_string()))
+            })
+            .transpose()
+        })
+    }
+
     /// A value from `meta`.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.query_row("SELECT value FROM meta WHERE key = $1", params![key], |r| r.get(0))
                     .optional()?,
@@ -1537,7 +1818,7 @@ impl Store {
 
     /// Stored SBOMs that fail their schema, by product, version and path, at most `limit`.
     pub fn invalid_sboms(&self, limit: usize) -> Result<Vec<InvalidSbom>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT r.product_purl, r.version, c.name, s.path, s.format, s.validation_error, s.uuid
                  FROM sboms s JOIN components c ON c.key = s.component_key JOIN releases r ON r.pos = c.release_pos
@@ -1563,7 +1844,7 @@ impl Store {
     /// itself is never read through the database; stream it with
     /// [`BlobStore::open_verified`](crate::blobs::BlobStore::open_verified).
     pub fn sbom_blob(&self, uuid: &Uuid) -> Result<Option<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT blob, media_type FROM sboms WHERE uuid = $1",
                 params![uuid.to_string()],
@@ -1581,9 +1862,11 @@ fn remove_unreferenced(c: &Connection, blobs: &BlobStore, candidates: Vec<String
     let unique: HashSet<String> = candidates.into_iter().collect();
     for sha256 in unique {
         let referenced = c
-            .query_row("SELECT 1 FROM sboms WHERE blob = $1 LIMIT 1", params![sha256], |_| {
-                Ok(())
-            })
+            .query_row(
+                "SELECT 1 FROM sboms WHERE blob = $1 UNION ALL SELECT 1 FROM artifact_history WHERE blob = $1 LIMIT 1",
+                params![sha256],
+                |_| Ok(()),
+            )
             .optional();
         match referenced {
             Ok(Some(())) => {}
@@ -1603,7 +1886,7 @@ mod tests {
 
     use super::*;
     use crate::blobs::digest;
-    use crate::models::{SbomRecord, Source};
+    use crate::models::Source;
 
     fn stage(store: &Store, contents: &[(Uuid, Vec<u8>)]) -> Vec<(Uuid, StagedBlob)> {
         contents
@@ -1646,6 +1929,9 @@ mod tests {
                     size: 1,
                     valid: Some(i % 2 == 0),
                     validation_error: (i % 2 == 1).then(|| "/: required property \"x\" is missing".to_owned()),
+                    version: 1,
+                    created: None,
+                    kind: crate::models::ArtifactKind::Bom,
                 }
             })
             .collect();
@@ -1664,8 +1950,36 @@ mod tests {
             error: None,
             sboms,
             signature: None,
+            collection: crate::models::CollectionRevision::initial(),
         };
         (record, contents)
+    }
+
+    #[test]
+    fn reads_go_ahead_while_the_writer_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.duckdb"), &dir.path().join("sboms")).unwrap();
+        let (record, contents) = component("maven:g:a:1::jar", "a", "1", 1);
+        let staged = stage(&store, &contents);
+        store.save_component("pkg:maven/g/a", "g:a", &record, staged).unwrap();
+        // Hold the writer, mid-transaction, and read from another thread meanwhile.
+        store
+            .with(|c| {
+                let tx = c.transaction()?;
+                tx.execute("UPDATE meta SET value = value WHERE key = 'x'", [])?;
+                let reader = store.clone();
+                let (done, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = done.send(reader.release("pkg:maven/g/a", "1").map(|r| r.is_some()));
+                });
+                let read = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("a read waited for the writer");
+                assert!(read.unwrap());
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

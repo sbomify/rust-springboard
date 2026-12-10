@@ -21,12 +21,12 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 # libtea-core is not on crates.io with the model constructors yet: pinned to a sbomify/libtea-rs
-# commit. It is master plus the server conformance checks (sbomify/libtea-rs#134) that
-# tests/conformance.rs runs; move to the merge commit once that lands, and to the crates.io release
-# once one is published. libtea-core and libtea-client must stay on the same commit.
+# master commit, the merge of the server conformance checks (sbomify/libtea-rs#134) that
+# tests/conformance.rs runs. Move to the crates.io release once one is published. libtea-core and
+# libtea-client must stay on the same commit.
 # Server-rendered pages (Jinja2 templates, as pypi-tea uses).
 minijinja = { version = "3.1", features = ["json", "serde", "urlencode"] }
-libtea-core = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "2522cbda48d44b9d968f70483a9f2a91a352b706" }
+libtea-core = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "6c2aee01fc196a91f4dad5cd45957119eda16c8b" }
 percent-encoding = "2.3"
 # OpenPGP (rPGP), to verify the .asc signatures Maven Central requires. Pinned below the newest
 # release, which is under 14 days old.
@@ -56,7 +56,7 @@ uuid = { version = "1.10", features = ["serde", "v5"] }
 sentry = { version = "0.49.6", default-features = false, features = ["test"] }
 # The rand that pgp 0.21 uses, to generate test keys.
 rand = "0.8"
-libtea-client = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "2522cbda48d44b9d968f70483a9f2a91a352b706" }
+libtea-client = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "6c2aee01fc196a91f4dad5cd45957119eda16c8b" }
 tempfile = "3.13"
 wiremock = "0.6"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
@@ -76,3 +76,8 @@ doc_markdown = "allow"
 debug = false
 [profile.test.package.libduckdb-sys]
 debug = false
+
+# Its own main: the test binary doubles as an osv-scanner stand-in (see the file).
+[[test]]
+name = "osv"
+harness = false

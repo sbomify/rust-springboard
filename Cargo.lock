@@ -2267,7 +2267,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libtea-client"
 version = "26.12.0"
-source = "git+https://github.com/sbomify/libtea-rs?rev=2522cbda48d44b9d968f70483a9f2a91a352b706#2522cbda48d44b9d968f70483a9f2a91a352b706"
+source = "git+https://github.com/sbomify/libtea-rs?rev=6c2aee01fc196a91f4dad5cd45957119eda16c8b#6c2aee01fc196a91f4dad5cd45957119eda16c8b"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2286,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "libtea-core"
 version = "26.12.0"
-source = "git+https://github.com/sbomify/libtea-rs?rev=2522cbda48d44b9d968f70483a9f2a91a352b706#2522cbda48d44b9d968f70483a9f2a91a352b706"
+source = "git+https://github.com/sbomify/libtea-rs?rev=6c2aee01fc196a91f4dad5cd45957119eda16c8b#6c2aee01fc196a91f4dad5cd45957119eda16c8b"
 dependencies = [
  "base64 0.23.1",
  "blake2 0.11.0",

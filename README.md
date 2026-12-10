@@ -44,6 +44,7 @@ graph LR
 Traffic can't turn into unbounded upstream work, and no SBOM can exhaust memory:
 
 - **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
+- **Reads don't wait for writes.** One connection writes, one transaction per stored release. Four more connections to the same database answer reads, each seeing the last committed state, so a lookup is never queued behind a write.
 - **One resolution per jar.** Every resolution is a job in a persistent queue ([Work queue](#work-queue)). Concurrent lookups of the same jar share one job, and at most `SPRINGBOARD_WORKER_CONCURRENCY` jobs reach upstream at once.
 - **Lookups are bounded.** A lookup of an unknown release queues it ahead of all other work, waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The job carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` lookups are queued, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
@@ -78,18 +79,51 @@ Back up the database and the directory together. Both must be on persistent stor
 
 ### Schema validation
 
-Every stored SBOM is checked against the official schema of its format: CycloneDX JSON 1.4, 1.5 and 1.6, and SPDX JSON 2.2 and 2.3. The schemas are vendored under [`schemas/`](schemas/) with their licences. Other formats (CycloneDX XML, SPDX tag-value, RDF and SPDX 3) are stored unchecked. An invalid SBOM is still stored and served, since it may well be useful. The result is recorded with it, and shown:
+Every stored SBOM is checked against the official schema of its format: CycloneDX JSON 1.4, 1.5 and 1.6, SPDX JSON 2.2 and 2.3, and SPDX 3.0.1 (JSON-LD). The schemas are vendored under [`schemas/`](schemas/) with their licences. SPDX tag-value 2.2 and 2.3 has no schema, so it is checked against the specification's own rules (below). CycloneDX XML, SPDX RDF and SPDX 3.0.0 are stored unchecked. An invalid SBOM is still stored and served, since it may well be useful. The result is recorded with it, and shown:
 
 - **in TEA**, in the artifact format's `description`, for example `Conforms to the CycloneDX 1.6 JSON schema` or `Does not conform to the CycloneDX 1.6 JSON schema: /components/3/type: "widget" is not one of the allowed values`
 - **on the admin API**, at `GET /sboms/invalid`, which lists every invalid SBOM with its first error
 
-General JSON Schema validators load the whole document. An SBOM is untrusted input of any size, so validation is one more streaming pass over the stored file instead, checking each value against every schema branch that applies to it as it goes. Most keywords are checked this way, including `allOf` / `anyOf` / `oneOf`, `pattern`, `required` and `additionalProperties`, as well as `date-time` and `uri` formats and the SPDX licence list. Three things are not checked:
+General JSON Schema validators load the whole document. An SBOM is untrusted input of any size, so validation is one more streaming pass over the stored file instead, checking each value against every schema branch that applies to it as it goes. Most keywords are checked this way:
+- **Combinators and structure.** `allOf` / `anyOf` / `oneOf`, `if` / `then` / `else`, `pattern`, `required`, `additionalProperties` and draft 2020-12 `$ref`s with sibling keywords.
+- **Formats.** `date-time`, `uri`, `iri-reference` and `idn-email`, and the SPDX licence list.
+- **`uniqueItems`.** Each item is reduced to a 16-byte canonical hash as it streams by, so equal items are found without keeping them. Object key order doesn't matter, and `1` equals `1.0`.
+- **Unique `bom-ref`s.** CycloneDX requires every `bom-ref` to be unique in the document, a rule no schema keyword expresses. It is checked the same way.
+- **`unevaluatedProperties: false`** (SPDX 3) is approximated: a property is allowed if any subschema the object's schema reaches declares it. This never rejects a valid document, but it can miss a property that is allowed only by a branch the object doesn't take.
 
-- `uniqueItems`
-- the `iri-reference` and `idn-email` formats
-- rules that no schema keyword expresses, such as unique `bom-ref`s
+**SPDX tag-value** is checked line by line:
+- **Syntax.** Every line is `Tag: value` with a tag the specification defines, and every `<text>` block is closed.
+- **Document creation fields.** They are present and well-formed: version, `CC0-1.0`, `SPDXRef-DOCUMENT`, namespace, creators and date.
+- **Required fields.** Packages, files (including their SHA1), snippets, extracted licences and annotations each have theirs, including the 2.2-only ones.
+- **Values.** `SPDXRef-` identifiers are well-formed and unique, and dates, checksums, `Relationship` and `ExternalRef` lines are valid.
 
-No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents: all 110 valid CycloneDX documents and both SPDX examples pass, and 65 of the 66 invalid CycloneDX documents are rejected. The one that isn't has duplicate `bom-ref`s.
+No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents:
+- **CycloneDX.** All 66 invalid documents are rejected (the one that slipped through before has duplicate `bom-ref`s). Every valid document passes except one, `valid-formulation-1.5.json`, which gives two different workspaces the same `bom-ref` and so breaks the specification its suite is for.
+- **SPDX.** The JSON and tag-value examples for 2.2 and 2.3 pass. The 25 SPDX 3.0.1 examples of spdx/spdx-examples pass too; those were checked locally and aren't vendored, because that repository is GPL-3.0.
+
+### Private repositories
+
+Point `SPRINGBOARD_MAVEN_REPOSITORY_URL` at a Nexus or Artifactory repository and give it a credential: `SPRINGBOARD_MAVEN_USERNAME` and `SPRINGBOARD_MAVEN_PASSWORD`, or `SPRINGBOARD_MAVEN_TOKEN`. The `_FILE` variants read the secret from a file.
+
+The credential goes only to URLs under the repository's base URL (same scheme, host, port and path prefix). That covers jars, range reads, checksums, `maven-metadata.xml`, POMs and `.asc` files. It never goes to a redirect target elsewhere, the keyserver, OSV or PostHog. Credentials are refused over plain `http`, except to `localhost`.
+
+### Nested SBOMs
+
+A Spring Boot archive nests its libraries in `BOOT-INF/lib/` (`WEB-INF/lib/` in a war), uncompressed. Each one is read in place by range, as an archive of its own, and the SBOMs it carries (`Sbom-Location`, `META-INF/sbom/`) are stored with the application's, named `<library jar>!/<member>`, for example `BOOT-INF/lib/lib-2.0.0.jar!/META-INF/sbom/bom.cdx.json`.
+
+- **Bounds.** At most 512 nested jars are read, 8 at a time, and 32 SBOMs per archive in all.
+- **Cost.** Each nested jar costs a local-header read and one tail read (its central directory). Its other members are never fetched.
+- **Skipped jars.** A compressed or corrupt nested jar is skipped with a log line. It doesn't make the application unreadable.
+
+### Sidecar SBOMs
+
+Projects that publish their SBOM with the CycloneDX Maven plugin instead of embedding it attach it with classifier `cyclonedx`, beside the main archive: `<artifact>-<version>-cyclonedx.json` and `-cyclonedx.xml`. Both are stored with the main archive's other SBOMs, validated and served the same way. Classifier archives (`-exec.jar`) get none: the plugin attaches one SBOM per project.
+
+### Snapshots
+
+A `-SNAPSHOT` version (`pkg:maven/com.example/orders@2.2.0-SNAPSHOT`) resolves to its latest build. That is the timestamped file the snapshot directory's `maven-metadata.xml` names (`orders-2.2.0-20261201.083000-12.jar`), or the plain `-SNAPSHOT` file in a repository that keeps only one. A build can also be named directly (`@2.2.0-20261201.083000-12`).
+
+A snapshot changes under the same version, so every scheduled refresh reads stored snapshots again, and a new build replaces the last one. Backfill and the check for new versions still list release versions only.
 
 ### Signature verification
 
@@ -105,6 +139,18 @@ Maven Central requires an OpenPGP signature beside every file it publishes (`<fi
 | `disabled` | `SPRINGBOARD_SIGNATURE_VERIFICATION=false` |
 
 **What `verified` does and doesn't mean.** It means the jar was signed by *that* key. It does **not** mean the key belongs to the project or its developers: nothing ties a Maven groupId to an OpenPGP key, and anyone can upload a key to a keyserver with any name in it. Treat the fingerprint as something to compare against a key you already trust.
+
+**Trusted keys.** To make that comparison part of the check, list the keys you trust per groupId in a TOML file and point `SPRINGBOARD_TRUSTED_KEYS` at it:
+
+```toml
+[[group]]
+prefix = "org.springframework"          # this groupId and every groupId under it
+fingerprints = ["<40 or 64 hex digits>"]
+```
+
+A verified jar whose groupId has a list then carries `trust: trusted` or `trust: untrusted`, and the page flags it. The most specific prefix decides. Groups not on the list get no `trust`.
+
+**Other files.** For a main archive, the Gradle module metadata (`.module`) and the `-sources` and `-javadoc` jars are checked too, when they have a `.asc`. Their statuses are under `files` (`module`, `sources`, `javadoc`). The jar's `.pom` is under `pom`.
 
 - **Off the lookup path.** A signature covers every byte of the jar, which is far more traffic than the range reads used for SBOMs. So it is checked by a job queued after the SBOMs are stored, at the lowest priority (10), behind every other kind of work. The jar is streamed through the verifier, never held in memory or written to disk, and capped at `SPRINGBOARD_MAX_ARCHIVE_BYTES`.
 - **Keys.** Keys are fetched by the signature's issuer fingerprint (or key ID, for older signatures) from the keyserver's VKS API, `keys.openpgp.org` by default. They are cached in DuckDB, at most 1 MiB each. Every `SPRINGBOARD_KEY_RECHECK_SECONDS`, a key that signed a verified jar is fetched again. If it has been revoked since, those jars become `failed`.
@@ -132,6 +178,11 @@ The server scans every stored SBOM for known vulnerabilities with [osv-scanner](
 
 The findings are served at `GET /vulnerabilities?purl=pkg:maven/<group>/<artifact>@<version>`, a non-TEA endpoint, per SBOM of the release. An SBOM that hasn't been scanned yet has `"scan": null`. It doesn't claim there's nothing to find.
 
+**Over TEA.** Each scanned component also gets a `VULNERABILITIES` artifact (TEA's artifact type for this): a CycloneDX 1.6 vulnerability report of its SBOMs' findings, `vulnerabilities.cdx.json`, made by this server.
+- **Contents.** Each finding has its source (NVD for a CVE, otherwise OSV), aliases, CVSS rating, summary, the package it affects, and the version that fixes it.
+- **Versioning.** The report carries no timestamps, so a rescan with the same findings changes nothing. New or resolved findings make a new artifact version and a new collection version, with reason `VEX_UPDATED`.
+- **Not an SBOM.** The report is never scanned, counted or listed as an SBOM. It is in TEA collections and downloads only.
+
 ### Configuration
 
 All settings are environment variables with the `SPRINGBOARD_` prefix:
@@ -143,6 +194,9 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_SERVER_ROOT_URL` | `http://localhost:8000` | Public root URL, used in discovery responses and `Content-Location` |
 | `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
 | `SPRINGBOARD_MAVEN_REPOSITORY_URL` | `https://repo1.maven.org/maven2/` | Repository to read jars from; empty turns Maven lookups off |
+| `SPRINGBOARD_MAVEN_USERNAME`, `SPRINGBOARD_MAVEN_PASSWORD` | unset | HTTP Basic credential for a private repository (Nexus, Artifactory, or a user token) |
+| `SPRINGBOARD_MAVEN_TOKEN` | unset | Bearer token for a private repository, instead of a user name and password |
+| `SPRINGBOARD_MAVEN_PASSWORD_FILE`, `SPRINGBOARD_MAVEN_TOKEN_FILE` | unset | Read the password or token from a file (systemd credentials, Docker secrets) |
 | `SPRINGBOARD_RESOLVE_WAIT_SECONDS` | `20` | How long a lookup of an unknown release waits |
 | `SPRINGBOARD_MAX_PENDING_LOOKUPS` | `500` | Lookups queued before new ones are shed |
 | `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Jobs and actuator polls talking to upstream at once |
@@ -156,6 +210,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_SIGNATURE_VERIFICATION` | `true` | Verify the OpenPGP signatures (`.asc`) of stored jars and POMs |
 | `SPRINGBOARD_KEYSERVER_URL` | `https://keys.openpgp.org/` | Keyserver (VKS API) signing keys are fetched from |
 | `SPRINGBOARD_KEY_RECHECK_SECONDS` | `604800` | How often a signing key is fetched again, to notice a revocation |
+| `SPRINGBOARD_TRUSTED_KEYS` | unset | TOML file of signing keys trusted per groupId prefix |
 | `SPRINGBOARD_OSV_SCANNER_PATH` | `osv-scanner` | osv-scanner v2 binary; empty turns vulnerability scanning off |
 | `SPRINGBOARD_OSV_BATCH_SIZE` | `50` | SBOMs per osv-scanner run |
 | `SPRINGBOARD_OSV_TIMEOUT_SECONDS` | `120` | Longest one run over a batch may take |
@@ -194,11 +249,12 @@ Actuator URLs are never published: an actuator component has no distribution.
 
 ### Work queue
 
-All upstream work on jars runs from a `jobs` table in DuckDB, inside the server process. Because the queue is in the database, a crash or restart doesn't lose work: jobs that were running are picked up again as soon as the server starts.
+All upstream work on jars and actuator targets runs from a `jobs` table in DuckDB, inside the server process. Because the queue is in the database, a crash or restart doesn't lose work: jobs that were running are picked up again as soon as the server starts.
 
 | Priority | Work |
 |---|---|
 | `0` interactive | A lookup of a release that isn't stored. Someone is waiting for it |
+| `3` actuator | A scheduled poll of an actuator target, every `SPRINGBOARD_ACTUATOR_POLL_SECONDS` |
 | `5` backfill | Archives or products an operator queued with `rusty-springboard queue backfill` |
 | `9` refresh | The scheduled check for new versions, or `rusty-springboard queue refresh` |
 | `10` signature | Verifying a stored jar's OpenPGP signature ([Signature verification](#signature-verification)) |
@@ -234,6 +290,7 @@ Every release with an SBOM has a public page, server-rendered from the database 
 | `/` | The stats dashboard ([Statistics](#statistics)); `/index.md` is its Markdown summary |
 | `/packages` | Releases with SBOMs, 50 per page, `?format=CycloneDX` or `?format=SPDX`, `?page=N` (`/packages.md`) |
 | `/package/<groupId>/<artifactId>/<version>` | One release: each jar's SBOMs with format, schema validation and download link, its signature check, and the known vulnerabilities across its SBOMs (`.md` and `.json` twins) |
+| `/release/<product release UUID>` | The same page for a release whose product isn't a Maven artifact, such as an actuator target with `purl = "pkg:generic/…"`. A Maven release's UUID redirects to its `/package/…` page |
 | `/llms.txt` | How agents should read the site |
 | `/robots.txt`, `/sitemap.xml` | Crawlers: pages in, API out |
 
@@ -313,17 +370,21 @@ rusty-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-e
 | `GET /componentReleases` | List or search component releases |
 | `GET /componentRelease/{uuid}` | Get a component release with its latest collection |
 | `GET /componentRelease/{uuid}/collection/latest`, `/collections`, `/collection/{version}` | Collections |
-| `GET /artifact/{uuid}/latest`, `/artifact/{uuid}/1` | Get an artifact (SBOM) |
-| `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/1/download` | Download the SBOM |
+| `GET /artifact/{uuid}/latest`, `/artifact/{uuid}/{version}` | Get an artifact (SBOM) |
+| `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/{version}/download` | Download the SBOM |
 | `GET /healthz` | `200` when the database answers |
 
 How rusty-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
 
-- **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. `-SNAPSHOT` versions are not supported: repositories publish them under timestamped file names.
+- **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. A `-SNAPSHOT` version resolves to its latest build ([Snapshots](#snapshots)).
 - **Paging.** Lists take `pageSize` (1 to 100, default 25) and return `hasNext` and `nextPageToken`. A token only works with the path, filters and sort that produced it. Otherwise the answer is `400 INVALID_PAGE_TOKEN`.
 - **Sorting.** `sortField` and `sortOrder` follow the spec, and ties are broken by `uuid`. Versions sort as strings. Across the whole catalog, `/productReleases` and `/componentReleases` sort only by `createdDate`; any other `sortField` there is `400 INVALID_REQUEST`.
 - **Dates.** `createdDate` is when rusty-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
-- **Artifacts.** Each SBOM has one revision, version `1`. The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/1/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`. A new actuator poll at the same version replaces the content under the same UUID.
+- **Artifacts.** The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/{version}/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`.
+- **Collection history.** A collection starts at version `1` (`INITIAL_RELEASE`). It gets a new version whenever the release's SBOMs change under the same release version: an actuator redeploy, a new snapshot build, a refresh that finds a changed archive, or a jar added to the release later. The update reason is `ARTIFACT_UPDATED`, `ARTIFACT_ADDED` or `ARTIFACT_REMOVED`.
+  - An SBOM whose content changed keeps its UUID and gets the next artifact version.
+  - Earlier collections stay listed under `/collections` and at `/collection/{version}`, with their artifacts at their own versions, and the earlier content stays downloadable.
+  - A re-read that finds the same content changes nothing.
 - **Lifecycle (CLE).** Neither source publishes lifecycle data, so the `/cle` endpoints answer `404 NOT_IMPLEMENTED`.
 
 ## Example
@@ -388,12 +449,27 @@ docker exec springboard rusty-springboard queue status
 - **What's in it.** The image is distroless (glibc, `libstdc++`, CA certificates, no shell) and runs as user `65532`. State lives in the `/data` volume.
 - **Health and scanning.** A `HEALTHCHECK` runs `rusty-springboard health`. Vulnerability scanning is off in the image; mount `osv-scanner` and set `SPRINGBOARD_OSV_SCANNER_PATH` to turn it on.
 - **How it's built.** `.github/workflows/image.yml` builds it from base images pinned by digest, using only first-party actions. It runs for every published final release (tag `vX.Y.Z` equal to `Cargo.toml`'s version, CalVer `YY.MM.PATCH` as in libtea-rs). It smoke-tests the image, pushes one tag (tags are never moved), and attests both its build provenance and a CycloneDX SBOM of the crate. Pull requests that change the image build and smoke-test it, without pushing.
+- **Reproducible.** The image is built with BuildKit (pinned by digest), with `SOURCE_DATE_EPOCH` set to the commit time and every timestamp rewritten to it (`.github/scripts/build-image.sh`). The same commit therefore gives the same image digest. Pull requests that change the image build it twice from scratch and fail if the two digests differ, so anyone can rebuild a published tag and compare.
 
 Check an image before running it:
 
 ```bash
 gh attestation verify oci://ghcr.io/sbomify/rusty-springboard:VERSION --repo sbomify/rusty-springboard \
   --signer-workflow sbomify/rusty-springboard/.github/workflows/image.yml
+```
+
+### Release binaries
+
+Every published release also carries `rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `…-aarch64-unknown-linux-gnu.tar.gz`, with `SHA256SUMS`, built by `.github/workflows/release.yml`.
+- **Build.** Each binary is the Dockerfile's `binary` stage, built natively on each architecture. The build is reproducible, and the tarball is too (sorted entries, fixed owner and mtime, `gzip -n`).
+- **Requirements.** A glibc Linux as new as Debian 12, and `libstdc++`.
+- **Attestation.** The tarballs and `SHA256SUMS` carry a build provenance attestation.
+
+```bash
+gh attestation verify rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz --repo sbomify/rusty-springboard \
+  --signer-workflow sbomify/rusty-springboard/.github/workflows/release.yml
+tar -xzf rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz
+sudo ./deploy/setup.sh rusty-springboard-VERSION-x86_64-unknown-linux-gnu/rusty-springboard
 ```
 
 ### Backups
@@ -443,7 +519,7 @@ MSRV is Rust 1.89. DuckDB is compiled from source (C++, bundled), so a cold buil
 
 ### libtea dependency
 
-The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. The pinned commit also has the server conformance checks ([sbomify/libtea-rs#134](https://github.com/sbomify/libtea-rs/pull/134)); move the pin to its merge commit once that lands. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. The pinned commit is the merge of the server conformance checks ([sbomify/libtea-rs#134](https://github.com/sbomify/libtea-rs/pull/134)). Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
 
 ### Conformance
 

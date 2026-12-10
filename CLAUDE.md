@@ -30,7 +30,7 @@ The rule, as in pypi-tea: **a lookup of a stored release never goes upstream**, 
 main.rs        CLI: serve / lookup / poll / queue (queue talks to the running server's admin API)
 app.rs         axum router, every TEA endpoint, paging and sorting, errors   (py: app.py, routes/tea.py)
 config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py: config.py)
-store.rs       All SQL (DuckDB). One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
+store.rs       All SQL (DuckDB). One writer connection (`with`) and READERS read-only clones (`read`) for queries that write nothing; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
 blobs.rs       SBOM content: one gzip file per distinct SBOM under SPRINGBOARD_SBOM_DIR, named by SHA-256, verified on read
 jobs.rs        Work queue types and rules: priorities 0/5/9, leases, backoff, backfill lists (py: jobs.py)
 resolver.rs    Lookups via the queue, the queue runner, scheduled refresh; actuator polling (py: lookup.py, worker.py)
@@ -83,7 +83,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 
 ## Deployment
 
-`deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
+`deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); builds go through `.github/scripts/build-image.sh` (BuildKit pinned by digest, `SOURCE_DATE_EPOCH` = commit time, `rewrite-timestamp`): reproducible, and PRs that touch the image check it by building twice. `.github/workflows/release.yml` attaches attested binary tarballs (the `binary` stage) to each release. `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
 
 ## Conformance
 

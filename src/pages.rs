@@ -6,6 +6,7 @@
 //! | `/` (`/index.md`) | Home: coverage and how to query |
 //! | `/packages` (`/packages.md`) | Releases with SBOMs, paged, `?format=CycloneDX\|SPDX` |
 //! | `/package/{groupId}/{artifactId}/{version}` (`.md`, `.json`) | One release: its SBOMs, validation, signatures, vulnerabilities |
+//! | `/release/{product release UUID}` (`.md`, `.json`) | The same, for a product that isn't a Maven artifact |
 //! | `/llms.txt`, `/robots.txt` | For agents and crawlers |
 //! | `/sitemap.xml`, `/sitemap-pages.xml`, `/sitemap-{n}.xml` | The sitemap, in stable shards of [`SHARD_SIZE`] pages |
 //! | `/static/…` | CSS, font, images, script (embedded) |
@@ -291,7 +292,14 @@ fn pending(state: &AppState, page: bool) -> Response {
 /// that isn't a Maven artifact.
 #[must_use]
 pub fn package_path(product_purl: &str, version: &str) -> Option<String> {
-    let coords = MavenCoordinates::parse(&format!("{product_purl}@{version}")).ok()?;
+    let Ok(coords) = MavenCoordinates::parse(&format!("{product_purl}@{version}")) else {
+        // A product that isn't a Maven artifact (an actuator target with its own PURL): by its
+        // product release's UUID.
+        return Some(format!(
+            "/release/{}",
+            crate::uuids::product_release(product_purl, version)
+        ));
+    };
     Some(format!(
         "/package/{}/{}/{}",
         coords.group,
@@ -324,7 +332,12 @@ fn signature_json(component: &ComponentRecord) -> Value {
     let Some(record) = &component.signature else {
         return Value::Null;
     };
-    let mut v = json!({"status": record.jar.name(), "pom": record.pom});
+    let mut v = json!({
+        "status": record.jar.name(),
+        "pom": record.pom,
+        "files": record.files,
+        "trust": record.trust,
+    });
     match &record.jar {
         SignatureStatus::Verified {
             fingerprint, user_ids, ..
@@ -354,9 +367,9 @@ fn page_context(release: &ReleaseRecord, scans: &HashMap<String, StoredScan>, ro
     let (mut total, mut scanned) = (0usize, 0usize);
     let mut scanned_at: Vec<Seconds> = Vec::new();
     let mut scanners = std::collections::BTreeSet::new();
-    for c in release.components.iter().filter(|c| !c.sboms.is_empty()) {
+    for c in release.components.iter().filter(|c| c.boms().next().is_some()) {
         let mut sboms = Vec::new();
-        for s in &c.sboms {
+        for s in c.boms() {
             let family = s.format.split('/').next().unwrap_or_default().to_owned();
             formats.insert(family.clone());
             total += 1;
@@ -508,13 +521,21 @@ async fn package(
     let Ok(coords) = MavenCoordinates::parse(&format!("{product}@{}", utf8_percent_encode(&version, MD_URL))) else {
         return not_found(&state, is_page);
     };
-    let Some(release) = release.filter(|r| r.components.iter().any(|c| !c.sboms.is_empty())) else {
+    let Some(release) = release.filter(|r| r.components.iter().any(|c| c.boms().next().is_some())) else {
         let key = coords.component_key();
         if store.call(move |s| s.is_queued(&key)).await.unwrap_or(false) {
             return pending(&state, is_page);
         }
         return not_found(&state, is_page);
     };
+    render_release(&state, release, kind).await
+}
+
+/// A release's page, or one of its twins.
+async fn render_release(state: &AppState, release: ReleaseRecord, kind: Twin) -> Response {
+    let state = state.clone();
+    let store = state.resolver.store().clone();
+    let is_page = matches!(kind, Twin::Html);
     let root = state.settings.server_root_url.clone();
     let Some(path) = package_path(&release.product_purl, &release.version) else {
         return not_found(&state, is_page);
@@ -523,7 +544,7 @@ async fn package(
     let digests: Vec<String> = release
         .components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(|s| s.sha256.clone()))
+        .flat_map(|c| c.boms().map(|s| s.sha256.clone()))
         .collect();
     let scans = match store.call(move |s| s.osv_scans(&digests)).await {
         Ok(s) => s,
@@ -727,6 +748,7 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
         "Allow: /$".to_owned(),
         "Allow: /package/".to_owned(),
         "Allow: /packages".to_owned(),
+        "Allow: /release/".to_owned(),
     ];
     lines.extend(DISALLOW.iter().map(|p| format!("Disallow: {p}")));
     lines.extend([String::new(), format!("Sitemap: {root}/sitemap.xml"), String::new()]);
@@ -901,6 +923,63 @@ async fn static_asset(Path(path): Path<String>) -> Response {
     )
 }
 
+/// The page of a release whose product isn't a Maven artifact: `/release/<product release UUID>`, and
+/// its `.md` and `.json` twins.
+async fn release_page(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let (id, kind) = if let Some(b) = id.strip_suffix(".md") {
+        (b.to_owned(), Twin::Markdown)
+    } else if let Some(b) = id.strip_suffix(".json") {
+        (b.to_owned(), Twin::Json)
+    } else {
+        (id, Twin::Html)
+    };
+    let is_page = matches!(kind, Twin::Html);
+    let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
+        return not_found(&state, is_page);
+    };
+    let found = state
+        .resolver
+        .store()
+        .call(move |s| {
+            let Some(entity) = s
+                .entity(&uuid)?
+                .filter(|e| e.kind == crate::models::EntityKind::ProductRelease)
+            else {
+                return Ok(None);
+            };
+            let Some(version) = entity.version else {
+                return Ok(None);
+            };
+            s.release(&entity.product_purl, &version)
+        })
+        .await;
+    match found {
+        Ok(Some(release)) if release.components.iter().any(|c| c.boms().next().is_some()) => {
+            // A Maven release's canonical page is under /package.
+            if MavenCoordinates::parse(&release.product_purl).is_ok()
+                && let Some(path) = package_path(&release.product_purl, &release.version)
+            {
+                let suffix = match kind {
+                    Twin::Html => "",
+                    Twin::Markdown => ".md",
+                    Twin::Json => ".json",
+                };
+                return with_headers(
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, format!("{path}{suffix}"))],
+                    )
+                        .into_response(),
+                    &[(header::CACHE_CONTROL, PAGE_CACHE.to_owned())],
+                );
+            }
+            render_release(&state, release, kind).await
+        }
+        Ok(_) => not_found(&state, is_page),
+        Err(e) => crate::app::ApiError::from(e).into_response(),
+    }
+}
+
 /// The page routes, to merge into the main router.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -911,6 +990,7 @@ pub fn routes() -> Router<AppState> {
         .route("/packages", get(packages))
         .route("/packages.md", get(packages_md))
         .route("/package/{group}/{artifact}/{version}", get(package))
+        .route("/release/{id}", get(release_page))
         .route("/sitemap.xml", get(sitemap_index))
         .route("/sitemap-{file}", get(sitemap_file))
         .route("/static/{*path}", get(static_asset))
@@ -965,7 +1045,13 @@ mod tests {
             package_path("pkg:maven/org.example/demo", "1.0.0").as_deref(),
             Some("/package/org.example/demo/1.0.0")
         );
-        assert_eq!(package_path("pkg:generic/thing", "1"), None);
+        assert_eq!(
+            package_path("pkg:generic/thing", "1"),
+            Some(format!(
+                "/release/{}",
+                crate::uuids::product_release("pkg:generic/thing", "1")
+            ))
+        );
         assert_eq!(
             vulnerability_url("CVE-2022-1471"),
             ("https://insights.sbomify.com/CVE-2022-1471/".to_owned(), true)

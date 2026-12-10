@@ -21,6 +21,8 @@ use crate::purl::MavenCoordinates;
 
 /// A lookup someone is waiting for.
 pub const PRIORITY_INTERACTIVE: i64 = 0;
+/// Polls of actuator targets: cheap, and their schedule should hold ahead of bulk work.
+pub const PRIORITY_ACTUATOR: i64 = 3;
 /// Bulk work an operator asked for.
 pub const PRIORITY_BACKFILL: i64 = 5;
 /// The scheduled refresh.
@@ -45,6 +47,8 @@ pub enum JobKind {
     Versions,
     /// Verify the stored archive's OpenPGP signature (see [`crate::signatures`]).
     Signature,
+    /// Poll an actuator target (`SPRINGBOARD_ACTUATOR_TARGETS`) and store what it serves.
+    Actuator,
 }
 
 impl JobKind {
@@ -55,6 +59,7 @@ impl JobKind {
             Self::Archive => "archive",
             Self::Versions => "versions",
             Self::Signature => "signature",
+            Self::Actuator => "actuator",
         }
     }
 
@@ -65,6 +70,7 @@ impl JobKind {
             "archive" => Some(Self::Archive),
             "versions" => Some(Self::Versions),
             "signature" => Some(Self::Signature),
+            "actuator" => Some(Self::Actuator),
             _ => None,
         }
     }
@@ -77,8 +83,37 @@ pub struct NewJob {
     pub key: String,
     /// What to do.
     pub kind: JobKind,
-    /// The archive's coordinates; unversioned for [`JobKind::Versions`].
-    pub coords: MavenCoordinates,
+    /// What it is about.
+    pub subject: Subject,
+}
+
+/// What a job is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// An archive's coordinates; unversioned for [`JobKind::Versions`].
+    Maven(MavenCoordinates),
+    /// An actuator target, by name.
+    Target(String),
+}
+
+impl Subject {
+    /// The Maven coordinates, for a Maven job.
+    #[must_use]
+    pub fn coords(&self) -> Option<&MavenCoordinates> {
+        match self {
+            Self::Maven(c) => Some(c),
+            Self::Target(_) => None,
+        }
+    }
+
+    /// As stored in the `purl` column: the archive PURL, or `actuator:<name>`.
+    #[must_use]
+    pub fn stored(&self) -> String {
+        match self {
+            Self::Maven(c) => c.archive_purl(),
+            Self::Target(name) => format!("actuator:{name}"),
+        }
+    }
 }
 
 impl NewJob {
@@ -98,7 +133,7 @@ impl NewJob {
         Self {
             key: coords.component_key(),
             kind: JobKind::Archive,
-            coords,
+            subject: Subject::Maven(coords),
         }
     }
 
@@ -109,7 +144,7 @@ impl NewJob {
         Self {
             key: versions_key(&coords),
             kind: JobKind::Versions,
-            coords,
+            subject: Subject::Maven(coords),
         }
     }
 }
@@ -121,7 +156,17 @@ impl NewJob {
         Self {
             key: format!("signature:{}", coords.component_key()),
             kind: JobKind::Signature,
-            coords,
+            subject: Subject::Maven(coords),
+        }
+    }
+
+    /// Poll the actuator target `name`.
+    #[must_use]
+    pub fn actuator(name: &str) -> Self {
+        Self {
+            key: format!("actuator:{name}"),
+            kind: JobKind::Actuator,
+            subject: Subject::Target(name.to_owned()),
         }
     }
 }
@@ -138,8 +183,8 @@ pub struct Job {
     pub key: String,
     /// What to do.
     pub kind: JobKind,
-    /// The archive's coordinates.
-    pub coords: MavenCoordinates,
+    /// What it is about.
+    pub subject: Subject,
     /// Priority; lower runs first.
     pub priority: i64,
     /// Attempts so far, this one included.
@@ -150,10 +195,15 @@ impl Job {
     /// A job as stored: `kind` and the PURL. `None` if the row can't be a job (it is dropped).
     #[must_use]
     pub fn from_row(key: String, kind: &str, purl: &str, priority: i64, attempts: i64) -> Option<Self> {
+        let kind = JobKind::parse(kind)?;
+        let subject = match kind {
+            JobKind::Actuator => Subject::Target(purl.strip_prefix("actuator:")?.to_owned()),
+            _ => Subject::Maven(MavenCoordinates::parse(purl).ok()?),
+        };
         Some(Self {
             key,
-            kind: JobKind::parse(kind)?,
-            coords: MavenCoordinates::parse(purl).ok()?,
+            kind,
+            subject,
             priority,
             attempts,
         })
@@ -258,9 +308,13 @@ mod tests {
     #[test]
     fn rows_round_trip() {
         let job = NewJob::versions(&MavenCoordinates::parse("pkg:maven/g/a@1?type=war").unwrap());
-        let row = Job::from_row(job.key.clone(), job.kind.as_str(), &job.coords.archive_purl(), 9, 1).unwrap();
-        assert_eq!(row.coords, job.coords);
+        let row = Job::from_row(job.key.clone(), job.kind.as_str(), &job.subject.stored(), 9, 1).unwrap();
+        assert_eq!(row.subject, job.subject);
         assert_eq!(row.kind, JobKind::Versions);
+        let poll = NewJob::actuator("orders");
+        let row = Job::from_row(poll.key.clone(), poll.kind.as_str(), &poll.subject.stored(), 9, 1).unwrap();
+        assert_eq!(row.subject, Subject::Target("orders".into()));
+        assert!(Job::from_row("k".into(), "actuator", "pkg:maven/g/a", 0, 0).is_none());
         assert!(Job::from_row("k".into(), "bogus", "pkg:maven/g/a", 0, 0).is_none());
     }
 }

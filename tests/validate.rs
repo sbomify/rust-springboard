@@ -35,18 +35,24 @@ fn check(path: &Path) -> Option<(String, Validation)> {
 
 #[test]
 fn upstream_valid_documents_are_valid() {
+    // Upstream examples that break a rule of the specification no schema keyword expresses: this
+    // one gives two different workspaces the bom-ref "workspace-1", which CycloneDX says MUST be
+    // unique (its own invalid-component-ref examples are exactly that, and are invalid).
+    const BREAK_THE_SPEC: &[&str] = &["valid-formulation-1.5.json"];
     let mut files = fixtures("cyclonedx/valid");
     files.extend(fixtures("spdx"));
     for path in files {
         let (format, result) = check(&path).unwrap_or_else(|| panic!("{} not recognised", path.display()));
+        if BREAK_THE_SPEC.contains(&path.file_name().unwrap().to_str().unwrap()) {
+            assert!(result.error().is_some_and(|e| e.contains("bom-ref")), "{result:?}");
+            continue;
+        }
         assert_eq!(result, Validation::Valid, "{} ({format})", path.display());
     }
 }
 
 #[test]
 fn upstream_invalid_documents_are_invalid() {
-    // Rules no JSON Schema keyword expresses: these pass a schema validator too.
-    const SCHEMA_VALID: &[&str] = &["invalid-component-ref-1.4.json"];
     let mut caught = 0;
     for path in fixtures("cyclonedx/invalid") {
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -55,10 +61,6 @@ fn upstream_invalid_documents_are_invalid() {
             assert!(name.starts_with("invalid-bomformat"), "{name} not recognised");
             continue;
         };
-        if SCHEMA_VALID.contains(&name) {
-            assert_eq!(result, Validation::Valid, "{name}");
-            continue;
-        }
         assert!(
             matches!(result, Validation::Invalid(_)),
             "{name} ({format}) passed validation"
@@ -128,4 +130,15 @@ async fn stored_sboms_carry_their_validation() {
     assert_eq!(invalid.len(), 1);
     assert_eq!(invalid[0].product_purl, "pkg:maven/com.example/bad");
     assert_eq!(invalid[0].path, "META-INF/sbom/application.cdx.json");
+}
+
+#[test]
+fn upstream_tag_value_examples_are_valid() {
+    for name in ["SPDXTagExample-v2.2.spdx", "SPDXTagExample-v2.3.spdx"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sboms/spdx")
+            .join(name);
+        let (format, result) = check(&path).unwrap();
+        assert_eq!(result, Validation::Valid, "{name} ({format})");
+    }
 }

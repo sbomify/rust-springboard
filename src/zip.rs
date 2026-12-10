@@ -47,6 +47,29 @@ impl ByteSource for Vec<u8> {
     }
 }
 
+/// A byte range of another source: a member stored uncompressed, such as a jar nested in a Spring
+/// Boot archive (`BOOT-INF/lib/*.jar` are always stored), read as a file of its own.
+pub struct Slice<'a, S> {
+    source: &'a S,
+    offset: u64,
+    len: u64,
+}
+
+impl<S: ByteSource + Sync> ByteSource for Slice<'_, S>
+where
+    S::Error: Send,
+{
+    type Error = S::Error;
+
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, len: u64) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        self.source.read_at(self.offset + offset, len)
+    }
+}
+
 /// Why a ZIP could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ZipError<E> {
@@ -132,6 +155,36 @@ impl<S: ByteSource + Sync> Archive<S> {
             source,
             chunks: tail.into_iter().collect(),
         }
+    }
+
+    /// The member `entry`, stored without compression, as a source of its own (a nested jar). `Ok(None)`
+    /// when it is compressed: then it can't be read in place, and a Spring Boot loader would refuse it
+    /// too.
+    pub async fn stored_member(&self, entry: &Entry) -> Result<Option<Slice<'_, S>>, ZipError<S::Error>> {
+        if entry.method != 0 || entry.flags & 1 != 0 || entry.compressed_size != entry.size {
+            return Ok(None);
+        }
+        let head = self.read_uncached(entry.header_offset, 30).await?;
+        if u32_at(&head, 0) != Some(LOCAL_SIG) {
+            return Err(corrupt(format!("{}: bad local header", entry.name)));
+        }
+        let name_len = u64::from(u16_at(&head, 26).unwrap_or_default());
+        let extra_len = u64::from(u16_at(&head, 28).unwrap_or_default());
+        let offset = entry
+            .header_offset
+            .checked_add(30 + name_len + extra_len)
+            .ok_or_else(|| corrupt("offset overflow"))?;
+        if offset
+            .checked_add(entry.size)
+            .is_none_or(|end| end > self.source.size())
+        {
+            return Err(corrupt(format!("{}: data is past the end of the file", entry.name)));
+        }
+        Ok(Some(Slice {
+            source: &self.source,
+            offset,
+            len: entry.size,
+        }))
     }
 
     async fn read(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, ZipError<S::Error>> {

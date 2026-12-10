@@ -1,7 +1,8 @@
 # Container image: ghcr.io/sbomify/rusty-springboard:X.Y.Z (CalVer, as libtea-rs: YY.MM.PATCH).
 #
-# On a pull request that changes the image (Dockerfile, .dockerignore, this file), the image is
-# built and smoke-tested, and nothing is pushed. When a final release is published (tag vX.Y.Z,
+# On a pull request that changes the image (Dockerfile, .dockerignore, this file, the build
+# scripts), the image is built twice from scratch and the two digests must be equal (the build is
+# reproducible: .github/scripts/build-image.sh), then smoke-tested; nothing is pushed. When a final release is published (tag vX.Y.Z,
 # equal to Cargo.toml's version, on master), it is built, smoke-tested, pushed under that one tag,
 # and attested twice: build provenance, and a CycloneDX SBOM of the crate made with
 # cargo-cyclonedx. Both attestations are verified against the pushed digest. A tag is never moved.
@@ -17,6 +18,8 @@ on:
       - Dockerfile
       - .dockerignore
       - .github/workflows/image.yml
+      - .github/scripts/build-image.sh
+      - .github/scripts/smoke-test-image.sh
   release:
     types: [published]
 
@@ -43,8 +46,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build
-        run: docker build --build-arg VERSION=pr --build-arg REVISION="$GITHUB_SHA" -t rusty-springboard:test .
+          fetch-depth: 1
+      # Twice, without cache: the same commit must give the same image.
+      - name: Build twice and compare
+        run: |
+          set -euo pipefail
+          first=$(.github/scripts/build-image.sh image pr "type=oci,dest=$RUNNER_TEMP/first.tar" --no-cache)
+          second=$(.github/scripts/build-image.sh image pr "type=oci,dest=$RUNNER_TEMP/second.tar" --no-cache)
+          echo "first build:  $first"
+          echo "second build: $second"
+          if [[ "$first" != "$second" || ! "$first" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "the image is not reproducible" >&2
+            exit 1
+          fi
+      - name: Load
+        run: .github/scripts/build-image.sh image pr "type=docker,name=rusty-springboard:test"
       - name: Smoke test
         run: .github/scripts/smoke-test-image.sh rusty-springboard:test
 
@@ -95,7 +111,7 @@ jobs:
       - name: Build
         env:
           VERSION: ${{ steps.tag.outputs.version }}
-        run: docker build --build-arg VERSION="$VERSION" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$VERSION" .
+        run: .github/scripts/build-image.sh image "$VERSION" "type=docker,name=$IMAGE:$VERSION"
       - name: Smoke test
         env:
           VERSION: ${{ steps.tag.outputs.version }}
@@ -114,8 +130,8 @@ jobs:
             echo "$IMAGE:$VERSION already exists; tags are never moved" >&2
             exit 1
           fi
-          docker push "$IMAGE:$VERSION"
-          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION" | cut -d@ -f2)
+          # The same reproducible build (from cache), pushed by BuildKit, which reports its digest.
+          digest=$(.github/scripts/build-image.sh image "$VERSION" "type=image,name=$IMAGE:$VERSION,push=true")
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "no digest for the pushed image: $digest" >&2
             exit 1

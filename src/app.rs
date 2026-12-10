@@ -18,7 +18,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use libtea_core::discovery::WellKnownEndpoint;
 use libtea_core::enums::{IdentifierType, TeaErrorCode as ErrorType};
-use libtea_core::{ApiVersion, Page, TeaErrorBody, Tei, WellKnownDocument};
+use libtea_core::{ApiVersion, Collection, Page, TeaErrorBody, Tei, WellKnownDocument};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -377,7 +377,7 @@ async fn resolve_purl(state: &AppState, value: &str) -> ApiResult<Option<(Releas
         value,
         found
             .as_ref()
-            .map(|(_, components)| components.iter().any(|c| !c.sboms.is_empty())),
+            .map(|(_, components)| components.iter().any(|c| c.boms().next().is_some())),
     );
     Ok(found)
 }
@@ -393,7 +393,7 @@ fn lookup_event(
     let version = purl::version_of(purl);
     let reason = match result {
         Ok(Some((_, components))) => {
-            let sboms: Vec<&SbomRecord> = components.iter().flat_map(|c| c.sboms.iter()).collect();
+            let sboms: Vec<&SbomRecord> = components.iter().flat_map(ComponentRecord::boms).collect();
             let mut formats: Vec<&str> = sboms
                 .iter()
                 .map(|s| s.format.split('/').next().unwrap_or_default())
@@ -566,12 +566,12 @@ async fn vulnerabilities(State(state): State<AppState>, Query(params): Params) -
     };
     let digests: Vec<String> = components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(|s| s.sha256.clone()))
+        .flat_map(|c| c.boms().map(|s| s.sha256.clone()))
         .collect();
     let scans = state.resolver.store().call(move |s| s.osv_scans(&digests)).await?;
     let sboms: Vec<Value> = components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(move |s| (c, s)))
+        .flat_map(|c| c.boms().map(move |s| (c, s)))
         .map(|(c, s)| {
             json!({
                 "component": c.name,
@@ -756,6 +756,64 @@ async fn product_collection_latest(State(state): State<AppState>, Path(uuid): Pa
     json(&tea::product_collection(&product_release_of(&state, &uuid).await?))
 }
 
+/// Every collection of a product release, oldest first: its history, then the current one.
+async fn product_collection_versions(state: &AppState, release: &ReleaseRecord) -> ApiResult<Vec<Collection>> {
+    let owner = uuids::product_release(&release.product_purl, &release.version);
+    let history = state
+        .resolver
+        .store()
+        .call(move |s| s.collection_history(&owner))
+        .await?;
+    let mut out = Vec::with_capacity(history.len() + 1);
+    for (_, json) in history {
+        let snapshot: crate::models::ReleaseSnapshot =
+            serde_json::from_str(&json).map_err(|e| ApiError::Internal(e.to_string()))?;
+        out.push(tea::product_collection(&ReleaseRecord {
+            components: snapshot.components,
+            collection: snapshot.collection,
+            ..release.clone()
+        }));
+    }
+    out.push(tea::product_collection(release));
+    Ok(out)
+}
+
+/// Every collection of a component release, oldest first.
+async fn component_collection_versions(state: &AppState, component: &ComponentRecord) -> ApiResult<Vec<Collection>> {
+    let owner = uuids::component_release(&component.key);
+    let history = state
+        .resolver
+        .store()
+        .call(move |s| s.collection_history(&owner))
+        .await?;
+    let mut out = Vec::with_capacity(history.len() + 1);
+    for (_, json) in history {
+        let old: ComponentRecord = serde_json::from_str(&json).map_err(|e| ApiError::Internal(e.to_string()))?;
+        out.push(tea::component_collection(&old));
+    }
+    out.push(tea::component_collection(component));
+    Ok(out)
+}
+
+/// A page of collections, by version (`sortOrder` as asked; newest first by default).
+fn collections_window(mut all: Vec<Collection>, params: &ListParams, uri: &Uri) -> ApiResult {
+    all.sort_by_key(|c| c.version);
+    if params.desc {
+        all.reverse();
+    }
+    window(all, params, &params.state(uri))
+}
+
+/// The collection with version `version` (a positive integer) of `all`.
+fn collection_by_version(all: Vec<Collection>, version: &str) -> ApiResult {
+    let version: u64 = version.parse().map_err(|_| ApiError::unknown())?;
+    let found = all
+        .into_iter()
+        .find(|c| c.version == version)
+        .ok_or_else(ApiError::unknown)?;
+    json(&found)
+}
+
 async fn product_collections(
     State(state): State<AppState>,
     uri: Uri,
@@ -764,17 +822,15 @@ async fn product_collections(
 ) -> ApiResult {
     let params = ListParams::parse(&params, &["version"], false)?;
     let release = product_release_of(&state, &uuid).await?;
-    window(vec![tea::product_collection(&release)], &params, &params.state(&uri))
+    collections_window(product_collection_versions(&state, &release).await?, &params, &uri)
 }
 
 async fn product_collection_version(
     State(state): State<AppState>,
     Path((uuid, version)): Path<(String, String)>,
 ) -> ApiResult {
-    if version != "1" {
-        return Err(ApiError::unknown());
-    }
-    json(&tea::product_collection(&product_release_of(&state, &uuid).await?))
+    let release = product_release_of(&state, &uuid).await?;
+    collection_by_version(product_collection_versions(&state, &release).await?, &version)
 }
 
 // --- components ---
@@ -880,22 +936,15 @@ async fn component_collections(
 ) -> ApiResult {
     let params = ListParams::parse(&params, &["version"], false)?;
     let component = component_of(&state, &uuid, EntityKind::ComponentRelease).await?;
-    window(
-        vec![tea::component_collection(&component)],
-        &params,
-        &params.state(&uri),
-    )
+    collections_window(component_collection_versions(&state, &component).await?, &params, &uri)
 }
 
 async fn component_collection_version(
     State(state): State<AppState>,
     Path((uuid, version)): Path<(String, String)>,
 ) -> ApiResult {
-    if version != "1" {
-        return Err(ApiError::unknown());
-    }
     let component = component_of(&state, &uuid, EntityKind::ComponentRelease).await?;
-    json(&tea::component_collection(&component))
+    collection_by_version(component_collection_versions(&state, &component).await?, &version)
 }
 
 // --- CLE: neither Maven repositories nor actuators publish lifecycle data; TEA makes it optional ---
@@ -920,19 +969,36 @@ async fn cle<const KIND: u8>(State(state): State<AppState>, Path(uuid): Path<Str
     }))
 }
 
-// --- artifacts: each SBOM has one revision, version 1, and "latest" is it ---
+// --- artifacts: an SBOM's versions; "latest" is the one its component has now ---
 
 async fn artifact_of(state: &AppState, uuid: &str, version: Option<&str>) -> ApiResult<(ComponentRecord, SbomRecord)> {
-    if version.is_some_and(|v| v != "1") {
-        return Err(ApiError::unknown());
+    let id = parse_uuid(uuid)?;
+    let version = version
+        .map(|v| v.parse::<u64>().map_err(|_| ApiError::unknown()))
+        .transpose()?;
+    // The current version, if it is the one asked for.
+    if let Ok(component) = component_of(state, uuid, EntityKind::Artifact).await
+        && let Some(sbom) = component.sboms.iter().find(|s| s.uuid == id)
+        && version.is_none_or(|v| v == sbom.version)
+    {
+        let sbom = sbom.clone();
+        return Ok((component, sbom));
     }
-    let component = component_of(state, uuid, EntityKind::Artifact).await?;
-    let uuid = parse_uuid(uuid)?;
-    let sbom = component
-        .sboms
-        .iter()
-        .find(|s| s.uuid == uuid)
-        .cloned()
+    // An earlier one: its content changed since, or it is gone from its component.
+    let Some(version) = version else {
+        return Err(ApiError::unknown());
+    };
+    let (key, sbom) = state
+        .resolver
+        .store()
+        .call(move |s| s.artifact_revision(&id, version))
+        .await?
+        .ok_or_else(ApiError::unknown)?;
+    let component = state
+        .resolver
+        .store()
+        .call(move |s| s.component(&key))
+        .await?
         .ok_or_else(ApiError::unknown)?;
     Ok((component, sbom))
 }
@@ -992,9 +1058,10 @@ async fn download(
     }
     let etag = format!("\"{}\"", sbom.sha256);
     let location = format!(
-        "{}/v{TEA_VERSION}/artifact/{}/1/download?mediaType={}",
+        "{}/v{TEA_VERSION}/artifact/{}/{}/download?mediaType={}",
         state.settings.server_root_url,
         sbom.uuid,
+        sbom.version,
         utf8_percent_encode(&sbom.media_type, NON_ALPHANUMERIC)
     );
     let mut out = HeaderMap::new();
@@ -1008,12 +1075,9 @@ async fn download(
     if etag_matches(headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, out).into_response());
     }
-    let uuid = sbom.uuid;
+    // The version's own content: an earlier version's file is kept while its history row names it.
     let store = state.resolver.store().clone();
-    let (sha256, media_type) = store
-        .call(move |s| s.sbom_blob(&uuid))
-        .await?
-        .ok_or_else(ApiError::unknown)?;
+    let (sha256, media_type) = (sbom.sha256.clone(), sbom.media_type.clone());
     out.insert(header::CONTENT_TYPE, value(&media_type)?);
     out.insert(header::CONTENT_LENGTH, HeaderValue::from(sbom.size));
     if let Some(a) = state.resolver.analytics() {

@@ -73,6 +73,79 @@ pub(crate) async fn stream_bounded(
     Ok(true)
 }
 
+/// A credential for a private repository (Nexus, Artifactory, ...).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// HTTP Basic: a user name and password (or an Artifactory/Nexus user token).
+    Basic {
+        /// User name.
+        username: String,
+        /// Password.
+        password: String,
+    },
+    /// `Authorization: Bearer <token>`.
+    Bearer(String),
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { username, .. } => write!(f, "Basic({username}, <redacted>)"),
+            Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+        }
+    }
+}
+
+/// Where a credential may be sent: only URLs under the repository's base (same scheme, host and
+/// port, and under its path), never a redirect target elsewhere, a keyserver or PostHog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoAuth {
+    base: Url,
+    credential: Credential,
+}
+
+impl RepoAuth {
+    /// A credential for the repository at `base`.
+    #[must_use]
+    pub fn new(base: Url, credential: Credential) -> Self {
+        Self { base, credential }
+    }
+
+    /// Whether `url` is under the repository base.
+    #[must_use]
+    pub fn covers(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|u| {
+            u.scheme() == self.base.scheme()
+                && u.host_str() == self.base.host_str()
+                && u.port_or_known_default() == self.base.port_or_known_default()
+                && u.path().starts_with(self.base.path())
+        })
+    }
+
+    /// `request` with the credential, if `url` is under the repository base.
+    pub fn apply(&self, request: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+        if !self.covers(url) {
+            return request;
+        }
+        match &self.credential {
+            Credential::Basic { username, password } => request.basic_auth(username, Some(password)),
+            Credential::Bearer(token) => request.bearer_auth(token),
+        }
+    }
+}
+
+/// `request`, with `auth`'s credential if it covers `url`.
+pub(crate) fn authorize(
+    auth: Option<&RepoAuth>,
+    request: reqwest::RequestBuilder,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    match auth {
+        Some(a) => a.apply(request, url),
+        None => request,
+    }
+}
+
 /// Parse an HTTP date (`Last-Modified`).
 #[must_use]
 pub fn parse_http_date(value: &str) -> Option<Seconds> {
@@ -85,6 +158,8 @@ pub enum RemoteSource {
     Ranged {
         /// HTTP client.
         client: reqwest::Client,
+        /// The repository's credential.
+        auth: Option<RepoAuth>,
         /// Archive URL.
         url: String,
         /// File size.
@@ -121,12 +196,11 @@ impl ByteSource for RemoteSource {
                 file.read_exact(&mut buf).await.map_err(io)?;
                 Ok(buf)
             }
-            Self::Ranged { client, url, .. } => {
+            Self::Ranged { client, url, auth, .. } => {
                 if len == 0 {
                     return Ok(Vec::new());
                 }
-                let resp = client
-                    .get(url)
+                let resp = authorize(auth.as_ref(), client.get(url), url)
                     .header(RANGE, format!("bytes={offset}-{}", offset + len - 1))
                     .send()
                     .await
@@ -174,6 +248,7 @@ pub struct MavenRepository {
     base: Url,
     client: reqwest::Client,
     max_archive_bytes: u64,
+    auth: Option<RepoAuth>,
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -191,32 +266,86 @@ impl MavenRepository {
             base,
             client,
             max_archive_bytes,
+            auth: None,
         }
     }
 
-    /// The URL of the archive `coords` names, if it has a version.
+    /// The same repository, sending `credential` with every request under its base.
+    #[must_use]
+    pub fn with_credential(mut self, credential: Option<Credential>) -> Self {
+        self.auth = credential.map(|c| RepoAuth::new(self.base.clone(), c));
+        self
+    }
+
+    /// The repository's credential, for other requests to it (signatures).
+    #[must_use]
+    pub fn auth(&self) -> Option<&RepoAuth> {
+        self.auth.as_ref()
+    }
+
+    /// A GET of `url`, with the credential if it is under the base.
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        authorize(self.auth.as_ref(), self.client.get(url), url)
+    }
+
+    /// The URL of the archive `coords` names, if it has a version. A timestamped snapshot
+    /// (`1.0-20240101.120000-3`) lives in its `-SNAPSHOT` directory.
     #[must_use]
     pub fn archive_url(&self, coords: &MavenCoordinates) -> Option<Url> {
         let file = coords.file_name()?;
-        let version = coords.version.as_ref()?;
-        let path = format!(
-            "{}/{}/{version}/{file}",
-            coords.group.replace('.', "/"),
-            coords.artifact
-        );
+        let dir = version_dir(coords.version.as_ref()?);
+        let path = format!("{}/{}/{dir}/{file}", coords.group.replace('.', "/"), coords.artifact);
         // Coordinates are restricted to path-safe characters, so this stays under the base.
         self.base.join(&path).ok()
     }
 
+    /// The timestamped version of the latest build of a `-SNAPSHOT`'s archive, from the snapshot
+    /// directory's `maven-metadata.xml`. `Ok(None)` when the repository has no such metadata (a
+    /// repository with non-unique snapshots serves the plain `-SNAPSHOT` file name instead).
+    pub async fn snapshot_build(&self, coords: &MavenCoordinates) -> Result<Option<String>, FetchError> {
+        let Some(version) = coords.version.as_deref().filter(|v| v.ends_with(SNAPSHOT)) else {
+            return Ok(None);
+        };
+        let path = format!(
+            "{}/{}/{version}/maven-metadata.xml",
+            coords.group.replace('.', "/"),
+            coords.artifact
+        );
+        let url = self
+            .base
+            .join(&path)
+            .map_err(|e| FetchError(format!("{path}: {e}")))?
+            .to_string();
+        let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
+        match resp.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
+            s => return Err(FetchError::status(&url, s)),
+        }
+        let body = read_bounded(resp, &url, MAX_METADATA_BYTES)
+            .await?
+            .ok_or_else(|| FetchError(format!("{url}: over {MAX_METADATA_BYTES} bytes")))?;
+        Ok(snapshot_value(
+            &String::from_utf8_lossy(&body),
+            version,
+            coords.classifier.as_deref(),
+            &coords.packaging,
+        )
+        .filter(|v| coords.with_version(v).is_ok()))
+    }
+
     /// Open the archive `coords` names. If the repository ignores `Range`, the archive is streamed to
-    /// a scratch file in `spill`.
+    /// a scratch file in `spill`. A `-SNAPSHOT` opens its latest build.
     pub async fn open(&self, coords: &MavenCoordinates, spill: &BlobStore) -> Result<Lookup, FetchError> {
-        let Some(url) = self.archive_url(coords) else {
+        let build = match self.snapshot_build(coords).await? {
+            Some(v) => coords.with_version(&v).ok(),
+            None => None,
+        };
+        let Some(url) = self.archive_url(build.as_ref().unwrap_or(coords)) else {
             return Ok(Lookup::NotFound);
         };
         let url = url.to_string();
         let resp = self
-            .client
             .get(&url)
             .header(RANGE, format!("bytes=-{TAIL_BYTES}"))
             .send()
@@ -243,6 +372,7 @@ impl MavenRepository {
                     .ok_or_else(|| FetchError(format!("{url}: range body does not match Content-Range")))?;
                 let source = RemoteSource::Ranged {
                     client: self.client.clone(),
+                    auth: self.auth.clone(),
                     url: url.clone(),
                     size,
                 };
@@ -298,6 +428,40 @@ impl MavenRepository {
         }
     }
 
+    /// The CycloneDX SBOMs the CycloneDX Maven plugin publishes beside a main archive, with
+    /// classifier `cyclonedx` (`<artifact>-<version>-cyclonedx.json` and `.xml`), staged in `blobs`.
+    /// A missing file is skipped; one over [`crate::jar::MAX_MEMBER_BYTES`] is skipped with a log.
+    pub async fn sidecar_sboms(
+        &self,
+        archive_url: &str,
+        packaging: &str,
+        blobs: &BlobStore,
+    ) -> Result<Vec<(String, crate::blobs::StagedBlob)>, FetchError> {
+        let Some(stem) = archive_url.strip_suffix(&format!(".{packaging}")) else {
+            return Ok(Vec::new());
+        };
+        let max = crate::jar::MAX_MEMBER_BYTES;
+        let mut found = Vec::new();
+        for ext in ["json", "xml"] {
+            let url = format!("{stem}-cyclonedx.{ext}");
+            let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
+            match resp.status() {
+                StatusCode::OK => {}
+                s if s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS => continue,
+                s => return Err(FetchError::status(&url, s)),
+            }
+            let storing = |e| FetchError(format!("{url}: storing the SBOM: {e}"));
+            let mut writer = crate::blobs::AsyncBlobWriter::new(blobs, max).await.map_err(storing)?;
+            if !stream_bounded(resp, &url, max, &mut writer).await? {
+                tracing::info!(%url, "sidecar SBOM over the size limit; skipped");
+                continue;
+            }
+            let name = url.rsplit('/').next().unwrap_or(&url).to_owned();
+            found.push((name, writer.finish().await.map_err(storing)?));
+        }
+        Ok(found)
+    }
+
     /// The checksums the repository publishes beside an archive (`.sha256`, `.sha512`, `.sha1`). A
     /// missing or malformed checksum file is skipped.
     pub async fn checksums(&self, archive_url: &str) -> Result<Vec<Digest>, FetchError> {
@@ -308,12 +472,7 @@ impl MavenRepository {
             ("sha1", ChecksumAlgorithm::Sha1, 40),
         ] {
             let url = format!("{archive_url}.{ext}");
-            let resp = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| FetchError::http(&url, &e))?;
+            let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
             match resp.status() {
                 StatusCode::OK => {}
                 s if s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS => continue,
@@ -350,12 +509,7 @@ impl MavenRepository {
             .join(&path)
             .map_err(|e| FetchError(format!("{path}: {e}")))?
             .to_string();
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| FetchError::http(&url, &e))?;
+        let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
@@ -372,6 +526,60 @@ impl MavenRepository {
                 .collect(),
         ))
     }
+}
+
+/// The suffix of a snapshot version.
+pub const SNAPSHOT: &str = "-SNAPSHOT";
+
+/// Whether `version` is a timestamped snapshot build, `<base>-<yyyyMMdd.HHmmss>-<build>`; its
+/// `-SNAPSHOT` version if so.
+#[must_use]
+pub fn timestamped_snapshot(version: &str) -> Option<String> {
+    let (rest, build) = version.rsplit_once('-')?;
+    let (base, stamp) = rest.rsplit_once('-')?;
+    let (date, time) = stamp.split_once('.')?;
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(date, 8)
+        && digits(time, 6)
+        && !build.is_empty()
+        && build.bytes().all(|b| b.is_ascii_digit())
+        && !base.is_empty())
+    .then(|| format!("{base}{SNAPSHOT}"))
+}
+
+/// The repository directory of `version`: its own, or a timestamped build's `-SNAPSHOT` directory.
+#[must_use]
+pub fn version_dir(version: &str) -> String {
+    timestamped_snapshot(version).unwrap_or_else(|| version.to_owned())
+}
+
+/// The text of the first `<tag>…</tag>` in `xml`, trimmed.
+fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&format!("</{tag}>"))? + start;
+    Some(xml[start..end].trim())
+}
+
+/// From a snapshot directory's `maven-metadata.xml`, the timestamped version of the file with this
+/// classifier and extension: a `<snapshotVersion>` entry (Maven 3), or else the `<snapshot>`
+/// timestamp and build number (Maven 2).
+#[must_use]
+pub fn snapshot_value(xml: &str, version: &str, classifier: Option<&str>, extension: &str) -> Option<String> {
+    let base = version.strip_suffix(SNAPSHOT)?;
+    if let Some(list) = element(xml, "snapshotVersions") {
+        for entry in list.split("<snapshotVersion>").skip(1) {
+            let entry = entry.split("</snapshotVersion>").next().unwrap_or_default();
+            let c = element(entry, "classifier").filter(|c| !c.is_empty());
+            if c == classifier && element(entry, "extension") == Some(extension) {
+                return element(entry, "value").map(str::to_owned);
+            }
+        }
+    }
+    let snapshot = element(xml, "snapshot")?;
+    let stamp = element(snapshot, "timestamp")?;
+    let build = element(snapshot, "buildNumber")?;
+    Some(format!("{base}-{stamp}-{build}"))
 }
 
 /// Largest `maven-metadata.xml` read. Spring Boot itself, with hundreds of releases, lists under 20 KB.
@@ -436,6 +644,66 @@ mod tests {
 </metadata>";
         assert_eq!(metadata_versions(xml), ["1.0", "1.1", "2.0", "2.1-SNAPSHOT"]);
         assert_eq!(metadata_versions("<metadata/>"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn snapshots() {
+        assert_eq!(
+            timestamped_snapshot("1.0-20240101.120000-3").as_deref(),
+            Some("1.0-SNAPSHOT")
+        );
+        assert_eq!(timestamped_snapshot("1.0-SNAPSHOT"), None);
+        assert_eq!(timestamped_snapshot("1.0-20240101-3"), None);
+        assert_eq!(timestamped_snapshot("2024.1-1"), None);
+        assert_eq!(version_dir("2.1.0-20261201.083000-12"), "2.1.0-SNAPSHOT");
+        assert_eq!(version_dir("2.1.0"), "2.1.0");
+        let xml = "<metadata><versioning><snapshot><timestamp>20261201.083000</timestamp>\
+            <buildNumber>12</buildNumber></snapshot><snapshotVersions>\
+            <snapshotVersion><extension>pom</extension><value>2.1.0-20261201.083000-12</value></snapshotVersion>\
+            <snapshotVersion><classifier>exec</classifier><extension>jar</extension><value>2.1.0-20261201.083000-11</value></snapshotVersion>\
+            <snapshotVersion><extension>jar</extension><value>2.1.0-20261201.083000-12</value></snapshotVersion>\
+            </snapshotVersions></versioning></metadata>";
+        assert_eq!(
+            snapshot_value(xml, "2.1.0-SNAPSHOT", None, "jar").as_deref(),
+            Some("2.1.0-20261201.083000-12")
+        );
+        assert_eq!(
+            snapshot_value(xml, "2.1.0-SNAPSHOT", Some("exec"), "jar").as_deref(),
+            Some("2.1.0-20261201.083000-11")
+        );
+        // Maven 2 metadata: only <snapshot>.
+        let old = "<metadata><versioning><snapshot><timestamp>20200101.000000</timestamp>\
+            <buildNumber>1</buildNumber></snapshot></versioning></metadata>";
+        assert_eq!(
+            snapshot_value(old, "1.0-SNAPSHOT", None, "war").as_deref(),
+            Some("1.0-20200101.000000-1")
+        );
+        assert_eq!(snapshot_value(xml, "2.1.0", None, "jar"), None);
+    }
+
+    #[test]
+    fn credentials_stay_under_the_base() {
+        let auth = RepoAuth::new(
+            Url::parse("https://nexus.example.com/repository/maven/").unwrap(),
+            Credential::Bearer("t".into()),
+        );
+        assert!(auth.covers("https://nexus.example.com/repository/maven/g/a/1/a-1.jar"));
+        assert!(auth.covers("https://nexus.example.com:443/repository/maven/x.asc"));
+        assert!(!auth.covers("https://nexus.example.com/repository/other/x"));
+        assert!(!auth.covers("http://nexus.example.com/repository/maven/x"));
+        assert!(!auth.covers("https://nexus.example.com:8443/repository/maven/x"));
+        assert!(!auth.covers("https://keys.openpgp.org/vks/v1/by-fingerprint/AB"));
+        assert!(!format!("{:?}", Credential::Bearer("secret".into())).contains("secret"));
+        assert!(
+            !format!(
+                "{:?}",
+                Credential::Basic {
+                    username: "u".into(),
+                    password: "secret".into()
+                }
+            )
+            .contains("secret")
+        );
     }
 
     #[test]

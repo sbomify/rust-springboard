@@ -295,3 +295,74 @@ async fn disabled() {
         .collect();
     assert!(asked.is_empty(), "no .asc is fetched");
 }
+
+#[tokio::test]
+async fn module_sources_javadoc_and_trusted_keys() {
+    use rusty_springboard::signatures::{Trust, TrustedKeys};
+    let key = keygen();
+    let other = keygen();
+    let (repo, _) = repository(Some((&key, None))).await;
+    // Module metadata and sources, signed; javadoc published without a signature (left out).
+    let module = br#"{"formatVersion":"1.1"}"#.to_vec();
+    let sources = b"PK fake sources".to_vec();
+    serve(&repo, &format!("/maven2/{DIR}/demo-1.0.0.module"), module.clone()).await;
+    serve(
+        &repo,
+        &format!("/maven2/{DIR}/demo-1.0.0.module.asc"),
+        sign(&key, &module),
+    )
+    .await;
+    serve(&repo, &format!("/maven2/{DIR}/demo-1.0.0-sources.jar"), sources.clone()).await;
+    // Signed by another key over other bytes: fails.
+    serve(
+        &repo,
+        &format!("/maven2/{DIR}/demo-1.0.0-sources.jar.asc"),
+        sign(&key, b"different"),
+    )
+    .await;
+    serve(
+        &repo,
+        &format!("/maven2/{DIR}/demo-1.0.0-javadoc.jar"),
+        b"javadoc".to_vec(),
+    )
+    .await;
+    let keyserver = MockServer::start().await;
+    serve_key(&keyserver, &key, &public(&key)).await;
+    let trusted = |fp: String| {
+        TrustedKeys::parse(&format!(
+            "[[group]]\nprefix = \"com.example\"\nfingerprints = [\"{fp}\"]\n"
+        ))
+        .unwrap()
+    };
+    let server = start(Some(&repo), |s| {
+        s.keyserver_url = format!("{}/", keyserver.uri()).parse().unwrap();
+        s.trusted_keys = trusted(fingerprint(&key));
+    })
+    .await;
+    let record = checked(&server).await;
+    assert!(matches!(record.jar, SignatureStatus::Verified { .. }), "{record:?}");
+    assert_eq!(record.trust, Some(Trust::Trusted));
+    assert_eq!(record.files.get("module").map(String::as_str), Some("verified"));
+    assert_eq!(record.files.get("sources").map(String::as_str), Some("failed"));
+    assert!(!record.files.contains_key("javadoc"), "no .asc: left out");
+
+    // The same jar, under a list that names another key.
+    let server = start(Some(&repo), |s| {
+        s.keyserver_url = format!("{}/", keyserver.uri()).parse().unwrap();
+        s.trusted_keys = trusted(fingerprint(&other));
+    })
+    .await;
+    assert_eq!(checked(&server).await.trust, Some(Trust::Untrusted));
+    // And /signature reports it.
+    let body: serde_json::Value = serde_json::from_slice(
+        &reqwest::get(format!("{}/signature?purl={PURL}", server.root))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["components"][0]["signature"]["trust"], "untrusted");
+    assert_eq!(body["components"][0]["signature"]["files"]["module"], "verified");
+}

@@ -5,23 +5,25 @@
 //! validators need the whole document as a `serde_json::Value`; an SBOM is untrusted input of any
 //! size, so this module interprets the schemas over one streaming serde pass instead:
 //!
-//! - Each value is checked against every schema that applies to it at once. `allOf`, `anyOf` and
-//!   `oneOf` branches are evaluated side by side and combined when the value ends, so nothing is
-//!   buffered to try a branch again.
+//! - Each value is checked against every schema that applies to it at once. `allOf`, `anyOf`, `oneOf`
+//!   and `if`/`then`/`else` branches are evaluated side by side and combined when the value ends, so
+//!   nothing is buffered to try a branch again.
 //! - Checked keywords: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`,
-//!   `items` (one schema, or a tuple with `additionalItems`), `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`, `maxLength`, `pattern`,
-//!   `allOf`, `anyOf`, `oneOf` and local `$ref`s.
-//! - `format: date-time` (RFC 3339) and `format: uri` (that it has a scheme) are checked; other
-//!   formats (`iri-reference`, `idn-email`) are not.
+//!   `unevaluatedProperties: false` (statically approximated: see `evaluated_names`), `items` (one
+//!   schema, or a tuple with `additionalItems`), `uniqueItems`, `minItems`, `maxItems`, `minimum`,
+//!   `maximum`, `minLength`, `maxLength`, `pattern`, `allOf`, `anyOf`, `oneOf`, `if`/`then`/`else`
+//!   and local `$ref`s (draft-07: replacing siblings; 2020-12: alongside them).
+//! - Formats: `date-time`, `uri`, `iri-reference`, `idn-email`.
+//! - `uniqueItems` and unique CycloneDX `bom-ref`s compare 16-byte canonical hashes of the values,
+//!   computed as they stream by; the values are never kept.
 //! - The CycloneDX schemas' references to the SPDX licence list (`spdx.schema.json`) and JSF
 //!   signatures (`jsf-0.82.schema.json`) are resolved against those files, vendored beside them.
-//! - Not checked: `uniqueItems` (it would need the values kept) and rules no schema keyword
-//!   expresses, such as every `bom-ref` being unique.
 //! - The reader is wrapped in a guard that ends the pass at a string or number token longer than
 //!   [`MAX_TOKEN_BYTES`], so no single value can make the parser buffer much either.
+//! - SPDX tag-value has no schema: [`crate::validate_tv`] checks it against the specification's rules.
 //!
 //! The result is [`Validation::Valid`], or [`Validation::Invalid`] with the first error and where it
-//! is (a JSON pointer). Other formats (XML, tag-value, SPDX 3) are [`Validation::NotChecked`].
+//! is (a JSON pointer). CycloneDX XML, SPDX RDF and SPDX 3.0.0 are [`Validation::NotChecked`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -32,7 +34,7 @@ use regex::Regex;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use crate::sbom_format::{CYCLONEDX_JSON, SPDX_JSON};
+use crate::sbom_format::{CYCLONEDX_JSON, SPDX_JSON, SPDX_TAG_VALUE};
 
 /// Longest string or number token read. A longer one makes the document invalid. Real SBOMs stay far
 /// below it; base64 attachments are the largest strings they carry.
@@ -80,6 +82,7 @@ struct Schemas {
     cyclonedx_1_6: Validator,
     spdx_2_2: Validator,
     spdx_2_3: Validator,
+    spdx_3_0_1: Validator,
 }
 
 fn schemas() -> &'static Schemas {
@@ -104,6 +107,7 @@ fn schemas() -> &'static Schemas {
             cyclonedx_1_6: load(include_str!("../schemas/cyclonedx/bom-1.6.schema.json"), &cdx_refs),
             spdx_2_2: load(include_str!("../schemas/spdx/spdx-2.2.schema.json"), &[]),
             spdx_2_3: load(include_str!("../schemas/spdx/spdx-2.3.schema.json"), &[]),
+            spdx_3_0_1: load(include_str!("../schemas/spdx3/spdx-3.0.1.schema.json"), &[]),
         }
     })
 }
@@ -118,6 +122,9 @@ pub fn validate(format: &str, media_type: &str, reader: impl Read) -> Validation
         (CYCLONEDX_JSON, "CycloneDX/1.6") => &s.cyclonedx_1_6,
         (SPDX_JSON, "SPDX/2.2") => &s.spdx_2_2,
         (SPDX_JSON, "SPDX/2.3") => &s.spdx_2_3,
+        (SPDX_JSON, "SPDX/3.0.1") => &s.spdx_3_0_1,
+        (SPDX_TAG_VALUE, "SPDX/2.2") => return crate::validate_tv::validate("2.2", reader),
+        (SPDX_TAG_VALUE, "SPDX/2.3") => return crate::validate_tv::validate("2.3", reader),
         _ => return Validation::NotChecked,
     };
     validator.validate(reader)
@@ -269,6 +276,47 @@ impl fmt::Display for Scalar {
     }
 }
 
+/// A `pattern`.
+#[derive(Debug)]
+enum Pattern {
+    Regex(Regex),
+    /// `^(?!_:).+:.+` (SPDX 3: an IRI, not a blank node). The `regex` crate has no look-ahead, and
+    /// this is the only pattern in the vendored schemas that needs one; any other fails to compile.
+    NotBlankNodeIri,
+}
+
+impl Pattern {
+    const NOT_BLANK_NODE_IRI: &'static str = "^(?!_:).+:.+";
+
+    fn compile(p: &str) -> Result<Self, SchemaError> {
+        if p == Self::NOT_BLANK_NODE_IRI {
+            return Ok(Self::NotBlankNodeIri);
+        }
+        Regex::new(p)
+            .map(Self::Regex)
+            .map_err(|e| SchemaError(format!("pattern {p:?}: {e}")))
+    }
+
+    fn is_match(&self, s: &str) -> bool {
+        match self {
+            Self::Regex(r) => r.is_match(s),
+            // At least one character before a colon, and one after it.
+            Self::NotBlankNodeIri => {
+                !s.starts_with("_:")
+                    && s.char_indices()
+                        .any(|(i, c)| c == ':' && i > 0 && i + 1 < s.len() && !s[..i].contains('\n'))
+            }
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Regex(r) => r.as_str(),
+            Self::NotBlankNodeIri => Self::NOT_BLANK_NODE_IRI,
+        }
+    }
+}
+
 /// The `format`s that are checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -276,6 +324,48 @@ enum Format {
     DateTime,
     /// An absolute URI: it has a scheme.
     Uri,
+    /// An IRI reference (RFC 3987): no whitespace, controls or characters an IRI never has.
+    IriReference,
+    /// An internationalised e-mail address: `local@domain`, both non-empty, no whitespace.
+    IdnEmail,
+}
+
+/// A value's canonical hash, for `uniqueItems` and duplicate `bom-ref`s: equal JSON values (object
+/// keys in any order, `1` and `1.0`) hash alike. Only these 16 bytes are kept per value, never the
+/// value.
+type Hash = [u8; 16];
+
+fn hash_of(parts: &[&[u8]]) -> Hash {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    let full = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// The hash of a string, for keeping identifiers seen without keeping them.
+pub(crate) fn hash_text(s: &str) -> Hash {
+    hash_of(&[b"s", s.as_bytes()])
+}
+
+fn number_hash(n: f64) -> Hash {
+    let n = if n == 0.0 { 0.0 } else { n };
+    hash_of(&[b"#", &n.to_bits().to_le_bytes()])
+}
+
+/// Whole-document checks no schema keyword expresses.
+#[derive(Default)]
+struct DocState {
+    /// Check that every `bom-ref` is unique (CycloneDX).
+    unique_refs: bool,
+    refs: HashSet<Hash>,
+    /// The first whole-document error.
+    error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -288,6 +378,7 @@ enum Additional {
 
 /// One schema object. Only the keywords this module checks are kept.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct Node {
     /// `true` schema, or one this module can't check (an external `$ref`): anything goes.
     any: bool,
@@ -313,9 +404,19 @@ struct Node {
     maximum: Option<f64>,
     min_length: Option<u64>,
     max_length: Option<u64>,
-    pattern: Option<Regex>,
+    pattern: Option<Pattern>,
     /// A `format` that is checked.
     format: Option<Format>,
+    /// `uniqueItems: true`.
+    unique_items: bool,
+    /// `if`, `then`, `else`.
+    condition: Option<(usize, Option<usize>, Option<usize>)>,
+    /// `unevaluatedProperties: false`: only the properties some subschema declares are allowed (see
+    /// [`Validator::evaluated`]).
+    unevaluated_deny: bool,
+    /// For `unevaluatedProperties: false`: the property names this node and every subschema it
+    /// reaches declares; `None` when one of them allows any (`additionalProperties` with a schema).
+    evaluated: Option<HashSet<String>>,
     all_of: Vec<usize>,
     any_of: Vec<usize>,
     one_of: Vec<usize>,
@@ -325,6 +426,8 @@ struct Node {
 struct Validator {
     nodes: Vec<Node>,
     root: usize,
+    /// Check that every `bom-ref` is unique (CycloneDX).
+    unique_refs: bool,
 }
 
 /// A schema couldn't be compiled. Only possible for a broken vendored schema.
@@ -339,6 +442,8 @@ struct Compiler<'a> {
     /// Documents by the name `$ref`s use; the main one is [`MAIN`].
     docs: HashMap<&'a str, Value>,
     nodes: Vec<Node>,
+    /// Draft 2020-12: a `$ref` applies alongside its siblings instead of replacing them.
+    draft_2020: bool,
     /// Compiled `$ref` targets, by document and JSON pointer.
     by_pointer: HashMap<(String, String), usize>,
 }
@@ -398,11 +503,17 @@ impl Compiler<'_> {
     fn compile_object(&mut self, o: &serde_json::Map<String, Value>, doc: &str) -> Result<Node, SchemaError> {
         let mut node = Node::default();
         if let Some(target) = o.get("$ref").and_then(Value::as_str) {
-            match self.reference(target, doc)? {
-                Some(id) => node.reference = Some(id),
-                None => node.any = true,
+            let target = self.reference(target, doc)?;
+            // draft-07: the other keywords are ignored. 2020-12: they apply too, the `$ref` as one more
+            // `allOf` member.
+            if !self.draft_2020 || o.len() == 1 {
+                match target {
+                    Some(id) => node.reference = Some(id),
+                    None => node.any = true,
+                }
+                return Ok(node);
             }
-            return Ok(node);
+            node.all_of.extend(target);
         }
         let uint = |k: &str| o.get(k).and_then(Value::as_u64);
         let float = |k: &str| o.get(k).and_then(Value::as_f64);
@@ -453,15 +564,26 @@ impl Compiler<'_> {
         node.min_length = uint("minLength");
         node.max_length = uint("maxLength");
         node.pattern = match o.get("pattern").and_then(Value::as_str) {
-            Some(p) => Some(Regex::new(p).map_err(|e| SchemaError(format!("pattern {p:?}: {e}")))?),
+            Some(p) => Some(Pattern::compile(p)?),
             None => None,
         };
         node.format = match o.get("format").and_then(Value::as_str) {
             Some("date-time") => Some(Format::DateTime),
             Some("uri") => Some(Format::Uri),
+            Some("iri-reference") => Some(Format::IriReference),
+            Some("idn-email") => Some(Format::IdnEmail),
             _ => None,
         };
-        node.all_of = self.list(o.get("allOf"), doc)?;
+        node.unique_items = o.get("uniqueItems") == Some(&Value::Bool(true));
+        let all_of = self.list(o.get("allOf"), doc)?;
+        node.all_of.extend(all_of);
+        if let Some(condition) = o.get("if") {
+            let condition = self.compile(condition, doc)?;
+            let then = o.get("then").map(|s| self.compile(s, doc)).transpose()?;
+            let otherwise = o.get("else").map(|s| self.compile(s, doc)).transpose()?;
+            node.condition = Some((condition, then, otherwise));
+        }
+        node.unevaluated_deny = o.get("unevaluatedProperties") == Some(&Value::Bool(false));
         node.any_of = self.list(o.get("anyOf"), doc)?;
         node.one_of = self.list(o.get("oneOf"), doc)?;
         Ok(node)
@@ -478,6 +600,8 @@ enum Expr {
     All(Vec<Expr>),
     Any(Vec<Expr>),
     One(Vec<Expr>),
+    /// `if` holds: `then`; otherwise `else`. Errors of the `if` itself never count.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 /// Deepest chain of `$ref`s followed without consuming a value.
@@ -493,15 +617,32 @@ impl Validator {
             docs.insert(*name, parse(text)?);
         }
         docs.insert(MAIN, main.clone());
+        let draft_2020 = main
+            .get("$schema")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("2020-12"));
         let mut compiler = Compiler {
+            draft_2020,
             docs,
             nodes: Vec::new(),
             by_pointer: HashMap::new(),
         };
         let root = compiler.compile(&main, MAIN)?;
+        // CycloneDX: every `bom-ref` must be unique, a rule its schema can't express.
+        let unique_refs = main
+            .get("$id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.contains("cyclonedx.org"));
+        let mut nodes = compiler.nodes;
+        for id in 0..nodes.len() {
+            if nodes[id].unevaluated_deny {
+                nodes[id].evaluated = evaluated_names(&nodes, id);
+            }
+        }
         Ok(Self {
-            nodes: compiler.nodes,
+            nodes,
             root,
+            unique_refs,
         })
     }
 
@@ -527,6 +668,14 @@ impl Validator {
             if !node.one_of.is_empty() {
                 parts.push(Expr::One(node.one_of.iter().map(|&s| self.expand(s)).collect()));
             }
+            if let Some((condition, then, otherwise)) = node.condition {
+                let branch = |s: Option<usize>| s.map_or(Expr::True, |s| self.expand(s));
+                parts.push(Expr::If(
+                    Box::new(self.expand(condition)),
+                    Box::new(branch(then)),
+                    Box::new(branch(otherwise)),
+                ));
+            }
             return if parts.len() == 1 {
                 parts.pop().unwrap_or(Expr::True)
             } else {
@@ -542,11 +691,17 @@ impl Validator {
         let mut leaves = Vec::new();
         let expr = number_leaves(&expr, &mut leaves);
         let path = Path::Root;
+        let doc = std::cell::RefCell::new(DocState {
+            unique_refs: self.unique_refs,
+            ..DocState::default()
+        });
         let mut de = serde_json::Deserializer::from_reader(BufReader::new(TokenGuard::new(reader, MAX_TOKEN_BYTES)));
         let results = match (Eval {
             v: self,
             leaves: &leaves,
             path: &path,
+            doc: &doc,
+            out: None,
         })
         .deserialize(&mut de)
         .and_then(|r| de.end().map(|()| r))
@@ -555,10 +710,66 @@ impl Validator {
             Err(e) => return Validation::Invalid(truncate(&format!("not valid JSON: {e}"))),
         };
         match judge(&expr, &results, &path) {
-            Ok(()) => Validation::Valid,
+            Ok(()) => match doc.into_inner().error {
+                None => Validation::Valid,
+                Some(e) => Validation::Invalid(truncate(&e)),
+            },
             Err(e) => Validation::Invalid(truncate(&e)),
         }
     }
+}
+
+/// Whether `s` can be an IRI reference (RFC 3987): no whitespace, no controls, none of `<>"{}|\^`` ` ``,
+/// and every `%` followed by two hex digits.
+fn is_iri_reference(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    s.chars()
+        .all(|c| !c.is_whitespace() && !c.is_control() && !"<>\"{}|\\^`".contains(c))
+        && bytes.iter().enumerate().all(|(i, b)| {
+            *b != b'%'
+                || (bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+        })
+}
+
+/// Whether `s` looks like an (internationalised) e-mail address: `local@domain`, both non-empty, no
+/// whitespace, and a domain with no empty label.
+fn is_email(s: &str) -> bool {
+    let Some((local, domain)) = s.rsplit_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && domain.split('.').all(|label| !label.is_empty())
+}
+
+/// The property names `id` and every subschema it reaches (`$ref`, `allOf`, `anyOf`, `oneOf`, `if`,
+/// `then`, `else`) declare: what `unevaluatedProperties` treats as evaluated. A static
+/// approximation: it doesn't ask which branches held, so a property declared only by a branch that
+/// failed is allowed too (never the other way round). `None` when one of them takes any property.
+fn evaluated_names(nodes: &[Node], id: usize) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut stack = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let node = &nodes[n];
+        if node.any || matches!(node.additional, Additional::Schema(_)) {
+            return None;
+        }
+        names.extend(node.properties.keys().cloned());
+        stack.extend(node.reference);
+        stack.extend(node.all_of.iter().chain(&node.any_of).chain(&node.one_of));
+        if let Some((c, t, e)) = node.condition {
+            stack.push(c);
+            stack.extend(t);
+            stack.extend(e);
+        }
+    }
+    Some(names)
 }
 
 /// Whether `s` starts with a URI scheme (`scheme:`), as an absolute URI does (RFC 3986).
@@ -592,6 +803,20 @@ fn number_leaves(expr: &Expr, leaves: &mut Vec<usize>) -> Expr {
         Expr::All(parts) => Expr::All(map(parts, leaves)),
         Expr::Any(parts) => Expr::Any(map(parts, leaves)),
         Expr::One(parts) => Expr::One(map(parts, leaves)),
+        Expr::If(c, t, e) => Expr::If(
+            Box::new(number_leaves(c, leaves)),
+            Box::new(number_leaves(t, leaves)),
+            Box::new(number_leaves(e, leaves)),
+        ),
+    }
+}
+
+/// Whether `expr` is, or starts with, an `if` that holds.
+fn selected(expr: &Expr, results: &[Option<String>], path: &Path<'_>) -> bool {
+    match expr {
+        Expr::If(condition, _, _) => judge(condition, results, path).is_ok(),
+        Expr::All(parts) => parts.iter().any(|p| selected(p, results, path)),
+        _ => false,
     }
 }
 
@@ -602,11 +827,18 @@ fn judge(expr: &Expr, results: &[Option<String>], path: &Path<'_>) -> Result<(),
         Expr::False => Err(path.error("no value is allowed here")),
         Expr::Leaf(i) => results[*i].clone().map_or(Ok(()), Err),
         Expr::All(parts) => parts.iter().try_for_each(|p| judge(p, results, path)),
+        Expr::If(condition, then, otherwise) => match judge(condition, results, path) {
+            Ok(()) => judge(then, results, path),
+            Err(_) => judge(otherwise, results, path),
+        },
         Expr::Any(parts) => {
             let mut first = None;
             for p in parts {
                 match judge(p, results, path) {
                     Ok(()) => return Ok(()),
+                    // A branch whose `if` held (SPDX 3: the class the object says it is) explains the
+                    // failure best.
+                    Err(e) if selected(p, results, path) => first = Some(e),
                     Err(e) => {
                         first.get_or_insert(e);
                     }
@@ -676,11 +908,22 @@ struct Eval<'a> {
     v: &'a Validator,
     leaves: &'a [usize],
     path: &'a Path<'a>,
+    /// Whole-document state.
+    doc: &'a std::cell::RefCell<DocState>,
+    /// Where to put the value's canonical hash, when someone needs it.
+    out: Option<&'a std::cell::Cell<Option<Hash>>>,
 }
 
 type Results = Vec<Option<String>>;
 
 impl Eval<'_> {
+    /// Record the value's hash, if it is wanted.
+    fn put(&self, hash: impl FnOnce() -> Hash) {
+        if let Some(out) = self.out {
+            out.set(Some(hash()));
+        }
+    }
+
     fn node(&self, leaf: usize) -> &Node {
         &self.v.nodes[self.leaves[leaf]]
     }
@@ -726,6 +969,12 @@ impl Eval<'_> {
                             Some(Format::Uri) if !has_scheme(s) => {
                                 return Some(self.path.error(format!("{value} is not an absolute URI")));
                             }
+                            Some(Format::IriReference) if !is_iri_reference(s) => {
+                                return Some(self.path.error(format!("{value} is not an IRI reference")));
+                            }
+                            Some(Format::IdnEmail) if !is_email(s) => {
+                                return Some(self.path.error(format!("{value} is not an e-mail address")));
+                            }
                             _ => {}
                         }
                         if let Some(pattern) = &node.pattern
@@ -752,10 +1001,15 @@ impl Eval<'_> {
                         expected.name(),
                         kind.name()
                     ))),
-                    _ => node.enumeration.as_ref().map(|_| {
+                    // `enum` and `const` hold only scalars here, which no object or array equals.
+                    _ if node.enumeration.is_some() => Some(
                         self.path
-                            .error(format!("an {} is not one of the allowed values", kind.name()))
-                    }),
+                            .error(format!("an {} is not one of the allowed values", kind.name())),
+                    ),
+                    _ => node
+                        .constant
+                        .as_ref()
+                        .map(|c| self.path.error(format!("an {} is not {c}", kind.name()))),
                 }
             })
             .collect()
@@ -815,7 +1069,7 @@ impl<'de> DeserializeSeed<'de> for Eval<'_> {
     type Value = Results;
 
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Results, D::Error> {
-        if self.leaves.is_empty() {
+        if self.leaves.is_empty() && self.out.is_none() {
             IgnoredAny::deserialize(d)?;
             return Ok(Vec::new());
         }
@@ -833,35 +1087,50 @@ impl<'de> Visitor<'de> for Eval<'_> {
     }
 
     fn visit_bool<E>(self, v: bool) -> Result<Results, E> {
+        self.put(|| hash_of(&[b"b", &[u8::from(v)]]));
         Ok(self.scalar(Type::Boolean, &Scalar::Bool(v)))
     }
 
     #[allow(clippy::cast_precision_loss)]
     fn visit_i64<E>(self, v: i64) -> Result<Results, E> {
+        self.put(|| number_hash(v as f64));
         Ok(self.scalar(Type::Integer, &Scalar::Number(v as f64)))
     }
 
     #[allow(clippy::cast_precision_loss)]
     fn visit_u64<E>(self, v: u64) -> Result<Results, E> {
+        self.put(|| number_hash(v as f64));
         Ok(self.scalar(Type::Integer, &Scalar::Number(v as f64)))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Results, E> {
+        self.put(|| number_hash(v));
         let kind = if v.fract() == 0.0 { Type::Integer } else { Type::Number };
         Ok(self.scalar(kind, &Scalar::Number(v)))
     }
 
     fn visit_str<E>(self, v: &str) -> Result<Results, E> {
+        self.put(|| hash_of(&[b"s", v.as_bytes()]));
         Ok(self.scalar(Type::String, &Scalar::String(v.to_owned())))
     }
 
     fn visit_unit<E>(self) -> Result<Results, E> {
+        self.put(|| hash_of(&[b"n"]));
         Ok(self.scalar(Type::Null, &Scalar::Null))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Results, A::Error> {
+        use sha2::Digest as _;
         let mut results = self.container(Type::Array);
         let mut count = 0u64;
+        // Items are hashed when this array's own hash is wanted, or an open leaf wants them unique.
+        let unique: Vec<usize> = (0..self.leaves.len())
+            .filter(|&i| results[i].is_none() && self.node(i).unique_items)
+            .collect();
+        let hash_items = self.out.is_some() || !unique.is_empty();
+        let mut seen: HashSet<Hash> = HashSet::new();
+        let mut array_hash = sha2::Sha256::new();
+        array_hash.update(b"a");
         loop {
             let index = usize::try_from(count).unwrap_or(usize::MAX);
             let path = Path::Index(self.path, index);
@@ -883,14 +1152,17 @@ impl<'de> Visitor<'de> for Eval<'_> {
             }
             let deny_extra = std::mem::take(&mut children.deny_extra);
             let mut present = false;
+            let slot = std::cell::Cell::new(None);
             children.apply(&mut results, &path, |leaves| {
                 let item = match leaves {
-                    None => seq.next_element::<IgnoredAny>()?.map(|_| None),
-                    Some(leaves) => seq
+                    None if !hash_items => seq.next_element::<IgnoredAny>()?.map(|_| None),
+                    leaves => seq
                         .next_element_seed(Eval {
                             v: self.v,
-                            leaves,
+                            leaves: leaves.unwrap_or(&[]),
                             path: &path,
+                            doc: self.doc,
+                            out: hash_items.then_some(&slot),
                         })?
                         .map(Some),
                 };
@@ -899,6 +1171,16 @@ impl<'de> Visitor<'de> for Eval<'_> {
             })?;
             if !present {
                 break;
+            }
+            if let Some(hash) = slot.get() {
+                array_hash.update(hash);
+                if !unique.is_empty() && !seen.insert(hash) {
+                    for &i in &unique {
+                        if results[i].is_none() {
+                            results[i] = Some(path.error("duplicates an earlier item (uniqueItems)"));
+                        }
+                    }
+                }
             }
             for i in deny_extra {
                 if results[i].is_none() {
@@ -913,6 +1195,12 @@ impl<'de> Visitor<'de> for Eval<'_> {
                 *r = Some(self.path.error(format!("{count} items is out of range")));
             }
         }
+        if let Some(out) = self.out {
+            let full = array_hash.finalize();
+            let mut hash = [0u8; 16];
+            hash.copy_from_slice(&full[..16]);
+            out.set(Some(hash));
+        }
         Ok(results)
     }
 
@@ -924,7 +1212,12 @@ impl<'de> Visitor<'de> for Eval<'_> {
             .flat_map(|i| self.node(i).required.iter().map(String::as_str))
             .collect();
         let mut seen: HashSet<String> = HashSet::new();
+        // (key hash, value hash), when this object's own hash is wanted; sorted at the end.
+        let mut pairs: Vec<(Hash, Hash)> = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
+            let is_ref = key == "bom-ref" && self.doc.borrow().unique_refs;
+            let hash_value = self.out.is_some() || is_ref;
+            let slot = std::cell::Cell::new(None);
             let path = Path::Key(self.path, &key);
             let mut children = Children::new();
             for (i, result) in results.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
@@ -934,17 +1227,37 @@ impl<'de> Visitor<'de> for Eval<'_> {
                     (None, Additional::Deny) => *result = Some(path.error("is not an allowed property")),
                     (None, Additional::Allow) => {}
                 }
+                if node.unevaluated_deny
+                    && result.is_none()
+                    && node.evaluated.as_ref().is_some_and(|names| !names.contains(&key))
+                {
+                    *result = Some(path.error("is not an allowed property (unevaluatedProperties)"));
+                }
             }
             children.apply(&mut results, &path, |leaves| match leaves {
-                None => map.next_value::<IgnoredAny>().map(|_| None),
-                Some(leaves) => map
+                None if !hash_value => map.next_value::<IgnoredAny>().map(|_| None),
+                leaves => map
                     .next_value_seed(Eval {
                         v: self.v,
-                        leaves,
+                        leaves: leaves.unwrap_or(&[]),
                         path: &path,
+                        doc: self.doc,
+                        out: hash_value.then_some(&slot),
                     })
                     .map(Some),
             })?;
+            if let Some(hash) = slot.get() {
+                if self.out.is_some() {
+                    pairs.push((hash_of(&[b"k", key.as_bytes()]), hash));
+                }
+                if is_ref {
+                    let mut doc = self.doc.borrow_mut();
+                    if !doc.refs.insert(hash) && doc.error.is_none() {
+                        doc.error =
+                            Some(path.error("is a bom-ref used earlier in the document; bom-refs must be unique"));
+                    }
+                }
+            }
             if wanted.contains(key.as_str()) {
                 seen.insert(key);
             }
@@ -958,6 +1271,14 @@ impl<'de> Visitor<'de> for Eval<'_> {
             {
                 *r = Some(self.path.error(format!("required property {missing:?} is missing")));
             }
+        }
+        if let Some(out) = self.out {
+            pairs.sort_unstable();
+            let flat: Vec<u8> = pairs
+                .iter()
+                .flat_map(|(k, v)| k.iter().chain(v.iter()).copied())
+                .collect();
+            out.set(Some(hash_of(&[b"o", &flat])));
         }
         Ok(results)
     }
@@ -1057,6 +1378,77 @@ mod tests {
             validate("CycloneDX/1.6", CYCLONEDX_JSON, bytes.as_slice()),
             Validation::Valid
         );
+    }
+
+    fn spdx3_doc() -> Value {
+        json!({
+            "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+            "@graph": [
+                {"type": "CreationInfo", "@id": "_:creationinfo", "specVersion": "3.0.1",
+                 "created": "2026-12-01T10:00:00Z", "createdBy": ["https://example.com/agent/tool"]},
+                {"type": "Tool", "spdxId": "https://example.com/agent/tool", "name": "rusty-springboard",
+                 "creationInfo": "_:creationinfo"},
+                {"type": "software_Package", "spdxId": "https://example.com/pkg/demo", "name": "demo",
+                 "software_packageVersion": "1.0.0", "creationInfo": "_:creationinfo"},
+                {"type": "SpdxDocument", "spdxId": "https://example.com/doc", "creationInfo": "_:creationinfo",
+                 "rootElement": ["https://example.com/pkg/demo"], "element": ["https://example.com/pkg/demo"]}
+            ]
+        })
+    }
+
+    #[test]
+    fn spdx_3() {
+        let check = |doc: &Value| validate("SPDX/3.0.1", SPDX_JSON, serde_json::to_vec(doc).unwrap().as_slice());
+        assert_eq!(check(&spdx3_doc()), Validation::Valid);
+        let mut doc = spdx3_doc();
+        doc["@graph"][2]["surprise"] = json!(1);
+        invalid(&check(&doc), "unevaluatedProperties");
+        let mut doc = spdx3_doc();
+        doc["@graph"][2]["type"] = json!("NoSuchClass");
+        invalid(&check(&doc), "/@graph/2");
+        let mut doc = spdx3_doc();
+        doc["@graph"][2]["spdxId"] = json!("_:blank");
+        invalid(&check(&doc), "spdxId");
+        let mut doc = spdx3_doc();
+        doc["@graph"][2].as_object_mut().unwrap().remove("creationInfo");
+        invalid(&check(&doc), "creationInfo");
+    }
+
+    #[test]
+    fn rules_beyond_types() {
+        // uniqueItems: equal items, whatever their key order, are duplicates.
+        let mut doc = cyclonedx_doc("1.6");
+        doc["components"][0]["components"] = json!([
+            {"type": "library", "name": "x", "version": "1", "properties": [{"name": "a", "value": "1"}]},
+            {"version": "1", "properties": [{"value": "1", "name": "a"}], "name": "x", "type": "library"}
+        ]);
+        invalid(&cdx("1.6", &doc), "uniqueItems");
+        let mut doc = cyclonedx_doc("1.6");
+        doc["dependencies"][0]["dependsOn"] = json!(["spring-core", "spring-core"]);
+        invalid(&cdx("1.6", &doc), "/dependencies/0/dependsOn/1");
+        let mut doc = cyclonedx_doc("1.6");
+        doc["dependencies"][0]["dependsOn"] = json!(["spring-core", "nested"]);
+        assert_eq!(cdx("1.6", &doc), Validation::Valid);
+
+        // A bom-ref used twice, anywhere in the document.
+        let mut doc = cyclonedx_doc("1.6");
+        doc["components"][0]["components"][0]["bom-ref"] = json!("demo");
+        invalid(&cdx("1.6", &doc), "bom-ref");
+
+        // Formats: an IRI reference and an e-mail address.
+        let mut doc = cyclonedx_doc("1.6");
+        doc["components"][0]["externalReferences"] = json!([{"type": "website", "url": "https://example.com/a b"}]);
+        invalid(&cdx("1.6", &doc), "IRI reference");
+        let mut doc = cyclonedx_doc("1.6");
+        doc["components"][0]["externalReferences"] = json!([{"type": "website", "url": "https://example.com/ä?q=%20"}]);
+        assert_eq!(cdx("1.6", &doc), Validation::Valid);
+        let mut doc = cyclonedx_doc("1.6");
+        doc["metadata"]["supplier"] = json!({"name": "Example", "contact": [{"email": "not an address"}]});
+        invalid(&cdx("1.6", &doc), "e-mail");
+        doc["metadata"]["supplier"]["contact"][0]["email"] = json!("sbom@exämple.com");
+        assert_eq!(cdx("1.6", &doc), Validation::Valid);
+        assert!(is_iri_reference("#fragment") && !is_iri_reference("%zz"));
+        assert!(is_email("a@b.c") && !is_email("@b.c") && !is_email("a@b..c"));
     }
 
     #[test]
@@ -1159,8 +1551,9 @@ mod tests {
         for (format, media_type) in [
             ("CycloneDX/1.6", crate::sbom_format::CYCLONEDX_XML),
             ("CycloneDX/1.3", CYCLONEDX_JSON),
+            // SPDX 3.0.0 (only 3.0.1 has its schema vendored), and tag-value of no known version.
             ("SPDX/3.0", SPDX_JSON),
-            ("SPDX/2.3", crate::sbom_format::SPDX_TAG_VALUE),
+            ("SPDX/2.1", crate::sbom_format::SPDX_TAG_VALUE),
         ] {
             assert_eq!(validate(format, media_type, &b"{}"[..]), Validation::NotChecked);
         }

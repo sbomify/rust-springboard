@@ -49,6 +49,9 @@ fn sbom_record(key: &str, path: &str, inspection: &Inspection, staged: &StagedBl
         size: staged.size,
         valid: inspection.validation.as_flag(),
         validation_error: inspection.validation.error().map(str::to_owned),
+        version: 1,
+        created: None,
+        kind: crate::models::ArtifactKind::Bom,
     }
 }
 
@@ -83,12 +86,17 @@ pub async fn maven(
         error: None,
         sboms: Vec::new(),
         signature: None,
+        collection: crate::models::CollectionRevision::initial(),
     };
     let mut contents = Vec::new();
     match repo.open(coords, blobs).await? {
         Lookup::NotFound => return Ok(None),
         Lookup::TooLarge(reason) => component.error = Some(reason),
         Lookup::Found(mut remote) => {
+            // A snapshot's file is its latest timestamped build.
+            if let Some(file) = remote.url.rsplit('/').next().filter(|f| !f.is_empty()) {
+                file.clone_into(&mut component.name);
+            }
             component.url = Some(remote.url.clone());
             component.size = Some(remote.size);
             component.release_date = remote.last_modified;
@@ -108,6 +116,24 @@ pub async fn maven(
                 Err(ZipError::Source(e)) => return Err(e.into()),
                 // The disk, not the archive, failed: try again later.
                 Err(ZipError::Store(e)) => return Err(FetchError(format!("storing SBOMs: {e}")).into()),
+            }
+            // The CycloneDX Maven plugin publishes the SBOM beside the main archive instead.
+            if coords.classifier.is_none() {
+                for (name, staged) in repo.sidecar_sboms(&remote.url, &coords.packaging, blobs).await? {
+                    let inspected = crate::jar::inspect_staged(staged)
+                        .await
+                        .map_err(|e| FetchError(format!("{name}: {e}")))?;
+                    match inspected {
+                        Some((inspection, staged)) => {
+                            let record = sbom_record(&key, &name, &inspection, &staged);
+                            contents.push((record.uuid, staged));
+                            component.sboms.push(record);
+                        }
+                        None => {
+                            tracing::info!(archive = %component.purl, file = %name, "sidecar is not an SBOM; skipped");
+                        }
+                    }
+                }
             }
             component.digests = repo.checksums(&remote.url).await?;
         }
@@ -185,6 +211,7 @@ pub async fn actuator(
         error: None,
         sboms: records,
         signature: None,
+        collection: crate::models::CollectionRevision::initial(),
     };
     Ok(Resolved {
         product_purl,

@@ -22,7 +22,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::config::{ActuatorTarget, Settings};
 use crate::ingest::{self, IngestError, Resolved};
-use crate::jobs::{self, Job, JobKind, NewJob};
+use crate::jobs::{self, Job, JobKind, NewJob, Subject};
 use crate::maven::{FetchError, MavenRepository};
 use crate::models::{ReleaseRecord, Source};
 use crate::osv;
@@ -87,6 +87,8 @@ struct Inner {
     signatures: Option<SignatureContext>,
     /// Vulnerability scanning; `None` when it is turned off.
     osv: Option<OsvContext>,
+    /// Actuator targets polled through the queue, by name ([`Resolver::poll_targets_forever`]).
+    targets: std::sync::RwLock<HashMap<String, ActuatorTarget>>,
     /// Product analytics, once started ([`Resolver::start_analytics`]).
     analytics: std::sync::OnceLock<crate::analytics::Analytics>,
 }
@@ -136,6 +138,10 @@ struct SignatureContext {
     client: reqwest::Client,
     max_archive_bytes: u64,
     key_recheck: Duration,
+    /// The repository's credential: jars, POMs and their `.asc` live there.
+    auth: Option<crate::maven::RepoAuth>,
+    /// Signing keys trusted per groupId.
+    trusted: signatures::TrustedKeys,
 }
 
 /// Resolves releases on demand, runs the work queue, and polls actuator targets. Cheap to clone.
@@ -147,6 +153,7 @@ impl Resolver {
     /// Nothing runs until [`Resolver::spawn_worker`].
     #[must_use]
     pub fn new(store: Store, maven: Option<MavenRepository>, client: reqwest::Client, settings: &Settings) -> Self {
+        let repo_auth = maven.as_ref().and_then(|m| m.auth().cloned());
         Self(Arc::new(Inner {
             store,
             maven,
@@ -158,6 +165,7 @@ impl Resolver {
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
             analytics: std::sync::OnceLock::new(),
+            targets: std::sync::RwLock::new(HashMap::new()),
             osv: settings.osv_scanner_path.clone().map(|path| OsvContext {
                 scanner: osv::ScannerConfig {
                     path,
@@ -181,6 +189,8 @@ impl Resolver {
                     client,
                     max_archive_bytes: settings.max_archive_bytes,
                     key_recheck: settings.key_recheck_interval,
+                    auth: repo_auth,
+                    trusted: settings.trusted_keys.clone(),
                 }
             }),
         }))
@@ -402,10 +412,16 @@ impl Resolver {
 
     /// Run one job. `Err` is worth retrying.
     async fn execute(&self, job: &Job) -> Result<Outcome, String> {
+        let coords = match (&job.subject, job.kind) {
+            (Subject::Target(name), JobKind::Actuator) => return self.poll_queued_target(name).await,
+            (Subject::Maven(coords), _) => coords,
+            (Subject::Target(_), kind) => return Err(format!("a {} job needs Maven coordinates", kind.as_str())),
+        };
         match job.kind {
+            JobKind::Actuator => unreachable!("handled above"),
             JobKind::Archive => {
                 let started = std::time::Instant::now();
-                let outcome = self.resolve_maven(&job.coords).await;
+                let outcome = self.resolve_maven(coords).await;
                 // Only releases someone asked for: backfill and refresh are bulk work, not use.
                 if job.priority == jobs::PRIORITY_INTERACTIVE
                     && let (Some(a), Ok(o)) = (self.analytics(), &outcome)
@@ -414,8 +430,8 @@ impl Resolver {
                 }
                 outcome
             }
-            JobKind::Versions => self.queue_new_versions(&job.coords, job.priority).await,
-            JobKind::Signature => self.check_signature(&job.coords).await,
+            JobKind::Versions => self.queue_new_versions(coords, job.priority).await,
+            JobKind::Signature => self.check_signature(coords).await,
         }
     }
 
@@ -432,6 +448,8 @@ impl Resolver {
                     resolved.component.signature = Some(SignatureRecord {
                         jar: SignatureStatus::Disabled,
                         pom: None,
+                        files: std::collections::BTreeMap::new(),
+                        trust: None,
                         checked_at: now(),
                     });
                 }
@@ -463,6 +481,9 @@ impl Resolver {
     }
 
     async fn release_indexed(&self, a: &crate::analytics::Analytics, job: &Job, outcome: &Outcome, took: Duration) {
+        let Some(coords) = job.subject.coords() else {
+            return;
+        };
         let key = job.key.clone();
         let component = self.0.store.call(move |s| s.component(&key)).await.ok().flatten();
         let sboms = component.as_ref().map_or(0, |c| c.sboms.len());
@@ -479,9 +500,9 @@ impl Resolver {
         a.capture(
             "release_indexed",
             serde_json::json!({
-                "package": job.coords.product_purl(),
-                "version": job.coords.version,
-                "archive": job.coords.archive_purl(),
+                "package": coords.product_purl(),
+                "version": coords.version,
+                "archive": coords.archive_purl(),
                 "in_repository": matches!(outcome, Outcome::Stored),
                 "has_sbom": sboms > 0,
                 "sbom_count": sboms,
@@ -526,10 +547,34 @@ impl Resolver {
             ),
             None => None,
         };
+        // The Gradle module metadata, sources and javadoc published beside a main archive: recorded
+        // only when they have a `.asc` (without one, a missing file and an unsigned one look alike).
+        let mut files = std::collections::BTreeMap::new();
+        if coords.classifier.is_none() {
+            for (name, suffix) in signatures::OTHER_FILES {
+                let Some(file_url) = signatures::sibling_url(coords, &url, suffix) else {
+                    continue;
+                };
+                let max = (suffix != ".module").then_some(ctx.max_archive_bytes);
+                let (status, _) = self
+                    .signature_of(ctx, &file_url, max)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if status != SignatureStatus::NotAvailable {
+                    files.insert(name.to_owned(), status.name().to_owned());
+                }
+            }
+        }
+        let trust = match &jar {
+            SignatureStatus::Verified { fingerprint, .. } => ctx.trusted.trust(&coords.group, fingerprint),
+            _ => None,
+        };
         tracing::info!(archive = %coords, status = jar.name(), pom = pom.as_deref().unwrap_or("-"), "signature checked");
         let record = SignatureRecord {
             jar,
             pom,
+            files,
+            trust,
             checked_at: now(),
         };
         self.0
@@ -554,7 +599,7 @@ impl Resolver {
     ) -> Result<(SignatureStatus, Option<(String, String)>), FetchError> {
         let failed =
             |reason: String, fingerprint: Option<String>| (SignatureStatus::Failed { reason, fingerprint }, None);
-        let Some(asc) = signatures::fetch_signature(&ctx.client, url).await? else {
+        let Some(asc) = signatures::fetch_signature(&ctx.client, ctx.auth.as_ref(), url).await? else {
             return Ok((SignatureStatus::NotAvailable, None));
         };
         let signature = match signatures::parse_signature(&asc) {
@@ -583,7 +628,16 @@ impl Resolver {
         let signed_at = signature.created().map(|t| i64::from(t.as_secs()));
         let verdict = match max {
             Some(max) => {
-                match signatures::verify_download(&ctx.client, url, max, signature, checked.signer.clone()).await? {
+                match signatures::verify_download(
+                    &ctx.client,
+                    ctx.auth.as_ref(),
+                    url,
+                    max,
+                    signature,
+                    checked.signer.clone(),
+                )
+                .await?
+                {
                     Streamed::Done(v) => v,
                     Streamed::TooLarge => {
                         let reason = format!("the file is over {max} bytes (SPRINGBOARD_MAX_ARCHIVE_BYTES)");
@@ -595,10 +649,12 @@ impl Resolver {
                     }
                 }
             }
-            None => match signatures::fetch_small(&ctx.client, url, signatures::MAX_POM_BYTES).await? {
-                Some(bytes) => signatures::verify(&signature, &checked.signer, bytes.as_slice()),
-                None => return Ok((SignatureStatus::NotAvailable, None)),
-            },
+            None => {
+                match signatures::fetch_small(&ctx.client, ctx.auth.as_ref(), url, signatures::MAX_POM_BYTES).await? {
+                    Some(bytes) => signatures::verify(&signature, &checked.signer, bytes.as_slice()),
+                    None => return Ok((SignatureStatus::NotAvailable, None)),
+                }
+            }
         };
         Ok(match verdict {
             Ok(()) => (
@@ -689,6 +745,8 @@ impl Resolver {
                         fingerprint: Some(fingerprint),
                     },
                     pom: None,
+                    files: std::collections::BTreeMap::new(),
+                    trust: None,
                     checked_at: now(),
                 };
                 self.0
@@ -785,10 +843,12 @@ impl Resolver {
             summary.vulnerable += results.iter().filter(|(_, r)| !r.findings.is_empty()).count() as u64;
             summary.unreadable += results.iter().filter(|(_, r)| r.error.is_some()).count() as u64;
             let s = scanner.clone();
+            let batch_digests: Vec<String> = results.iter().map(|(sha, _)| sha.clone()).collect();
             self.0
                 .store
                 .call(move |st| st.save_osv_scans(&s, now(), &results))
                 .await?;
+            self.update_reports(batch_digests).await?;
         }
         summary.pruned = self.0.store.call(Store::prune_osv_scans).await? as u64;
         if summary.scanned > 0 {
@@ -800,6 +860,72 @@ impl Resolver {
             );
         }
         Ok(summary)
+    }
+
+    /// Remake the vulnerability report of every component with an SBOM among `sha256s`, from the
+    /// scans of all its SBOMs, and store it as the component's `VULNERABILITIES` artifact. An
+    /// unchanged report changes nothing; a changed one is a new collection version (`VEX_UPDATED`).
+    async fn update_reports(&self, sha256s: Vec<String>) -> Result<(), StoreError> {
+        let keys = self.0.store.call(move |s| s.components_with_sboms(&sha256s)).await?;
+        for key in keys {
+            let k = key.clone();
+            let found = self
+                .0
+                .store
+                .call(move |s| {
+                    let Some(release) = s.release_of_component(&k)? else {
+                        return Ok(None);
+                    };
+                    let Some(component) = release.components.iter().find(|c| c.key == k).cloned() else {
+                        return Ok(None);
+                    };
+                    let digests: Vec<String> = component.boms().map(|b| b.sha256.clone()).collect();
+                    let scans = s.osv_scans(&digests)?;
+                    Ok(Some((release.product_purl, release.product_name, component, scans)))
+                })
+                .await?;
+            let Some((product_purl, product_name, component, scans)) = found else {
+                continue;
+            };
+            if scans.is_empty() {
+                continue;
+            }
+            let findings: Vec<osv::Finding> = scans.values().flat_map(|s| s.findings.clone()).collect();
+            let content = osv::report(&component.name, &component.version, &component.purl, &findings);
+            let blobs = self.0.store.blobs().clone();
+            let staged = tokio::task::spawn_blocking(move || blobs.stage(&content))
+                .await
+                .map_err(|e| StoreError::Task(e.to_string()))??;
+            let record = crate::models::SbomRecord {
+                uuid: crate::uuids::artifact(&component.key, osv::REPORT_PATH),
+                path: osv::REPORT_PATH.to_owned(),
+                format: "CycloneDX/1.6".to_owned(),
+                media_type: crate::sbom_format::CYCLONEDX_JSON.to_owned(),
+                sha256: staged.sha256.clone(),
+                size: staged.size,
+                valid: None,
+                validation_error: None,
+                version: 1,
+                created: None,
+                kind: crate::models::ArtifactKind::Vulnerabilities,
+            };
+            if component
+                .sboms
+                .iter()
+                .any(|s| s.uuid == record.uuid && s.sha256 == record.sha256)
+            {
+                continue;
+            }
+            let mut updated = component.clone();
+            updated.sboms.retain(|s| s.kind.is_bom());
+            let uuid = record.uuid;
+            updated.sboms.push(record);
+            self.0
+                .store
+                .call(move |s| s.save_component(&product_purl, &product_name, &updated, vec![(uuid, staged)]))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Whether vulnerability scanning is on.
@@ -873,6 +999,22 @@ impl Resolver {
                 let checks: Vec<NewJob> = kinds.iter().map(NewJob::versions).collect();
                 let products = s.enqueue(&checks, jobs::PRIORITY_REFRESH, None)?;
                 let mut archives = 0;
+                // Snapshots move: a new build replaces the last under the same version.
+                let snapshots: Vec<NewJob> = if existing {
+                    Vec::new()
+                } else {
+                    s.maven_component_keys()?
+                        .iter()
+                        .filter_map(|k| MavenCoordinates::from_component_key(k))
+                        .filter(|c| {
+                            c.version
+                                .as_deref()
+                                .is_some_and(|v| v.ends_with(crate::maven::SNAPSHOT))
+                        })
+                        .map(NewJob::archive)
+                        .collect()
+                };
+                archives += s.enqueue(&snapshots, jobs::PRIORITY_REFRESH, None)?;
                 if existing {
                     let wanted: HashSet<String> = kinds.iter().map(MavenCoordinates::component_key).collect();
                     let stored: Vec<NewJob> = s
@@ -882,7 +1024,7 @@ impl Resolver {
                         .filter(|c| wanted.contains(&c.unversioned().component_key()))
                         .map(NewJob::archive)
                         .collect();
-                    archives = s.enqueue(&stored, jobs::PRIORITY_REFRESH, None)?;
+                    archives += s.enqueue(&stored, jobs::PRIORITY_REFRESH, None)?;
                 }
                 Ok(RefreshCounts { products, archives })
             })
@@ -962,6 +1104,34 @@ impl Resolver {
         let Ok(_permit) = self.0.permits.acquire().await else {
             return Err(IngestError::Unusable("shutting down".to_owned()));
         };
+        self.poll(target).await
+    }
+
+    /// The queued poll of the target `name`. A target no longer configured is dropped; a fetch
+    /// failure is retried by the queue; a target whose SBOMs can't make a release is logged and
+    /// dropped until the next scheduled poll.
+    async fn poll_queued_target(&self, name: &str) -> Result<Outcome, String> {
+        let target = self
+            .0
+            .targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned();
+        let Some(target) = target else {
+            return Ok(Outcome::Missing);
+        };
+        match self.poll(&target).await {
+            Ok(()) => Ok(Outcome::Stored),
+            Err(IngestError::Fetch(e)) => Err(e.to_string()),
+            Err(e @ IngestError::Unusable(_)) => {
+                tracing::warn!(target = %name, error = %e, "actuator target can't be indexed");
+                Ok(Outcome::Missing)
+            }
+        }
+    }
+
+    async fn poll(&self, target: &ActuatorTarget) -> Result<(), IngestError> {
         let resolved = ingest::actuator(&self.0.client, target, self.0.store.blobs()).await?;
         let (version, sboms) = (resolved.component.version.clone(), resolved.component.sboms.len());
         self.save(resolved)
@@ -971,19 +1141,31 @@ impl Resolver {
         Ok(())
     }
 
-    /// Poll every target now, then every `interval`, forever.
+    /// Queue a poll of every target now, then every `interval`, forever. Polls run as jobs
+    /// ([`PRIORITY_ACTUATOR`](jobs::PRIORITY_ACTUATOR)): they share the queue's concurrency, survive a
+    /// restart, and a failed poll is retried with the queue's backoff.
     pub async fn poll_targets_forever(self, targets: Vec<ActuatorTarget>, interval: Duration) {
+        let polls: Vec<NewJob> = targets.iter().map(|t| NewJob::actuator(&t.name)).collect();
+        *self
+            .0
+            .targets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            targets.into_iter().map(|t| (t.name.clone(), t)).collect();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let this = &self;
-            let polls = targets.iter().map(|t| async move {
-                if let Err(e) = this.poll_target(t).await {
-                    tracing::warn!(target = %t.name, error = %e, "actuator poll failed");
-                }
-            });
-            futures_util::future::join_all(polls).await;
+            let jobs = polls.clone();
+            match self
+                .0
+                .store
+                .call(move |s| s.enqueue(&jobs, jobs::PRIORITY_ACTUATOR, None))
+                .await
+            {
+                Ok(_) => self.0.wake.notify_one(),
+                Err(e) => tracing::warn!(error = %e, "queueing actuator polls failed"),
+            }
         }
     }
 }

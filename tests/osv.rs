@@ -1,11 +1,14 @@
-//! Vulnerability scans, with a stand-in for osv-scanner (a shell script), so no test needs the
-//! binary or the network.
-#![cfg(unix)]
+//! Vulnerability scans, with a stand-in for osv-scanner, so no test needs the binary or the
+//! network. The stand-in is this test binary itself, copied under the name
+//! `osv-scanner-stand-in-<mode>`: started under that name, `main` acts as osv-scanner instead of
+//! running the tests. That works on every platform (a shell script wouldn't on Windows), so this
+//! file has its own `main` (`harness = false` in Cargo.toml).
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 use common::{publish, spring_boot_jar, start};
@@ -14,51 +17,126 @@ use rusty_springboard::resolver::ScanError;
 use serde_json::{Value, json};
 use wiremock::MockServer;
 
-/// A stand-in for osv-scanner v2. It reports one vulnerability for every SBOM that contains
-/// `VULNERABLE`, rejects (as osv-scanner does) any run that includes an SBOM containing `BROKEN`,
-/// and fails every run with `down` as its mode. Each run's files are appended to `log`.
+const STAND_IN: &str = "osv-scanner-stand-in-";
+
+/// The finding the stand-in reports for an SBOM that contains `VULNERABLE`.
+fn finding() -> Value {
+    json!([{
+        "package": {"name": "org.yaml:snakeyaml", "version": "1.33", "ecosystem": "Maven",
+                    "purl": "pkg:maven/org.yaml/snakeyaml@1.33"},
+        "vulnerabilities": [{"id": "GHSA-mjmj-j48q-9wg2", "aliases": ["CVE-2022-1471"],
+            "summary": "SnakeYaml Constructor RCE",
+            "affected": [{"package": {"name": "org.yaml:snakeyaml", "ecosystem": "Maven"},
+                          "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0"}]}]}]}],
+        "groups": [{"ids": ["GHSA-mjmj-j48q-9wg2"], "aliases": ["CVE-2022-1471"], "max_severity": "8.3"}]
+    }])
+}
+
+/// Act as osv-scanner v2 (`mode` is `ok` or `down`): report one vulnerability for every SBOM that
+/// contains `VULNERABLE`, reject (as osv-scanner does) any run that includes an SBOM containing
+/// `BROKEN`, and fail every run in `down` mode. Each run's files are appended to `runs.log` beside
+/// the executable. Returns the exit code.
+fn act_as_scanner(mode: &str) -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("osv-scanner version: 2.9.9");
+        return 0;
+    }
+    let (mut out, mut files) = (None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--output-file" => out = it.next().cloned(),
+            "--lockfile" => files.extend(it.next().cloned()),
+            _ => {}
+        }
+    }
+    let exe = std::env::current_exe().unwrap();
+    let log = exe.parent().unwrap().join("runs.log");
+    let mut line = std::fs::read_to_string(&log).unwrap_or_default();
+    line.push_str(&files.join(" "));
+    line.push('\n');
+    std::fs::write(&log, line).unwrap();
+    if mode == "down" {
+        eprintln!("fetching vulnerabilities: connection refused");
+        return 127;
+    }
+    let content = |f: &String| std::fs::read_to_string(f).unwrap_or_default();
+    if let Some(f) = files.iter().find(|f| content(f).contains("BROKEN")) {
+        eprintln!("failed: extracting as sbom/cdx-json: {f}: bad document");
+        return 127;
+    }
+    let mut found = 0;
+    let results: Vec<Value> = files
+        .iter()
+        .map(|f| {
+            let packages = if content(f).contains("VULNERABLE") {
+                found = 1;
+                finding()
+            } else {
+                json!([])
+            };
+            json!({"source": {"path": f, "type": "sbom"}, "packages": packages})
+        })
+        .collect();
+    std::fs::write(out.unwrap(), serde_json::to_vec(&json!({"results": results})).unwrap()).unwrap();
+    found
+}
+
+/// A stand-in for osv-scanner in `dir`, in `mode`: this binary, linked or copied under its name.
 fn stand_in(dir: &Path, mode: &str) -> PathBuf {
-    let log = dir.join("runs.log");
-    let script = dir.join("osv-scanner");
-    std::fs::write(
-        &script,
-        format!(
-            r#"#!/bin/sh
-if [ "$1" = "--version" ]; then echo "osv-scanner version: 2.9.9"; exit 0; fi
-out=""; files=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --output-file) out="$2"; shift 2;;
-    --lockfile) files="$files $2"; shift 2;;
-    *) shift;;
-  esac
-done
-echo "$files" >> "{log}"
-if [ "{mode}" = down ]; then echo "fetching vulnerabilities: connection refused" >&2; exit 127; fi
-for f in $files; do
-  if grep -q BROKEN "$f"; then echo "failed: extracting as sbom/cdx-json: $f: bad document" >&2; exit 127; fi
-done
-found=0; sep=""
-printf '{{"results":[' > "$out"
-for f in $files; do
-  if grep -q VULNERABLE "$f"; then
-    pkgs='[{{"package":{{"name":"org.yaml:snakeyaml","version":"1.33","ecosystem":"Maven","purl":"pkg:maven/org.yaml/snakeyaml@1.33"}},"vulnerabilities":[{{"id":"GHSA-mjmj-j48q-9wg2","aliases":["CVE-2022-1471"],"summary":"SnakeYaml Constructor RCE","affected":[{{"package":{{"name":"org.yaml:snakeyaml","ecosystem":"Maven"}},"ranges":[{{"type":"ECOSYSTEM","events":[{{"introduced":"0"}},{{"fixed":"2.0"}}]}}]}}]}}],"groups":[{{"ids":["GHSA-mjmj-j48q-9wg2"],"aliases":["CVE-2022-1471"],"max_severity":"8.3"}}]}}]'
-    found=1
-  else
-    pkgs='[]'
-  fi
-  printf '%s{{"source":{{"path":"%s","type":"sbom"}},"packages":%s}}' "$sep" "$f" "$pkgs" >> "$out"
-  sep=","
-done
-printf ']}}' >> "$out"
-exit $found
-"#,
-            log = log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    script
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("{STAND_IN}{mode}{}", std::env::consts::EXE_SUFFIX);
+    let path = dir.join(name);
+    if std::fs::hard_link(&exe, &path).is_err() {
+        std::fs::copy(&exe, &path).unwrap();
+    }
+    path
+}
+
+type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
+
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    if let Some(mode) = stem.strip_prefix(STAND_IN) {
+        std::process::exit(act_as_scanner(mode));
+    }
+    let tests: [(&str, Test); 3] = [
+        ("findings_are_a_tea_vulnerabilities_artifact", || {
+            Box::pin(findings_are_a_tea_vulnerabilities_artifact())
+        }),
+        ("scans_store_findings_by_sbom", || {
+            Box::pin(scans_store_findings_by_sbom())
+        }),
+        ("an_unavailable_scanner_records_nothing", || {
+            Box::pin(an_unavailable_scanner_records_nothing())
+        }),
+    ];
+    let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let mut failed = 0;
+    let mut ran = 0;
+    for (name, test) in tests {
+        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        ran += 1;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test()))).is_ok();
+        println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        if !ok {
+            failed += 1;
+        }
+    }
+    println!(
+        "\ntest result: {}. {} passed; {failed} failed; 0 ignored; 0 measured; 0 filtered out",
+        if failed == 0 { "ok" } else { "FAILED" },
+        ran - failed
+    );
+    std::process::exit(i32::from(failed > 0));
 }
 
 fn runs(dir: &Path) -> Vec<usize> {
@@ -102,7 +180,6 @@ async fn report(server: &common::TestServer, name: &str) -> Value {
     serde_json::from_slice(&reqwest::get(url).await.unwrap().bytes().await.unwrap()).unwrap()
 }
 
-#[tokio::test]
 async fn scans_store_findings_by_sbom() {
     let tools = tempfile::tempdir().unwrap();
     let scanner = stand_in(tools.path(), "ok");
@@ -164,7 +241,6 @@ async fn scans_store_findings_by_sbom() {
     );
 }
 
-#[tokio::test]
 async fn an_unavailable_scanner_records_nothing() {
     let tools = tempfile::tempdir().unwrap();
     let scanner = stand_in(tools.path(), "down");
@@ -191,4 +267,64 @@ async fn an_unavailable_scanner_records_nothing() {
         server.resolver.scan_vulnerabilities(None, false).await,
         Err(ScanError::Disabled)
     ));
+}
+
+async fn findings_are_a_tea_vulnerabilities_artifact() {
+    use libtea_core::enums::{ArtifactType, CollectionUpdateReasonType};
+    let tools = tempfile::tempdir().unwrap();
+    let scanner = stand_in(tools.path(), "ok");
+    let repo = MockServer::start().await;
+    let server = start(Some(&repo), |s| s.osv_scanner_path = Some(scanner.clone())).await;
+    stored(&repo, &server, "vulnerable", "app-VULNERABLE").await;
+    let service = server.service();
+    let found = service
+        .discover_identifier(None, Some("pkg:maven/com.example/vulnerable@1.0.0"))
+        .await
+        .unwrap();
+    let before = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(before.latest_collection.version, 1);
+    assert_eq!(before.latest_collection.artifacts.len(), 1);
+
+    server.resolver.scan_vulnerabilities(None, false).await.unwrap();
+    let after = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(after.latest_collection.version, 2);
+    assert_eq!(
+        after.latest_collection.update_reason.reason_type,
+        CollectionUpdateReasonType::VexUpdated
+    );
+    let report = after
+        .latest_collection
+        .artifacts
+        .iter()
+        .find(|a| a.artifact_type == ArtifactType::Vulnerabilities)
+        .expect("a VULNERABILITIES artifact");
+    let url = format!("{}/artifact/{}/latest/download", server.base(), report.uuid);
+    let body = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["vulnerabilities"][0]["id"], "CVE-2022-1471");
+    assert_eq!(
+        doc["vulnerabilities"][0]["affects"][0]["ref"],
+        "pkg:maven/org.yaml/snakeyaml@1.33"
+    );
+    assert_eq!(
+        doc["vulnerabilities"][0]["recommendation"],
+        "Upgrade org.yaml:snakeyaml to 2.0"
+    );
+    // It is a valid CycloneDX 1.6 document.
+    let validation =
+        rusty_springboard::validate::validate("CycloneDX/1.6", "application/vnd.cyclonedx+json", body.as_ref());
+    assert_eq!(validation.as_flag(), Some(true), "{:?}", validation.error());
+
+    // The same findings again: nothing changes.
+    server.resolver.scan_vulnerabilities(None, true).await.unwrap();
+    let again = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(again.latest_collection, after.latest_collection);
+    // It isn't an SBOM: not on the pages' SBOM list, not scanned itself.
+    let json = report_json(&server).await;
+    assert_eq!(json["sbom_count"], 1);
+}
+
+async fn report_json(server: &common::TestServer) -> Value {
+    let url = format!("{}/package/com.example/vulnerable/1.0.0.json", server.root);
+    serde_json::from_slice(&reqwest::get(url).await.unwrap().bytes().await.unwrap()).unwrap()
 }
