@@ -327,7 +327,9 @@ async fn streams_a_large_sbom_end_to_end() {
     }))
     .unwrap();
     publish(&repo, JAR, spring_boot_jar(Some(&sbom)), true, Duration::ZERO).await;
-    let server = start(Some(&repo), |_| {}).await;
+    // Resolving a 6 MB member takes seconds on a slow CI runner: don't let the 5 s test default turn
+    // that into a 503.
+    let server = start(Some(&repo), |s| s.resolve_wait = Duration::from_secs(120)).await;
     let service = server.service();
 
     let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
