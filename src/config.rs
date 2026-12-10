@@ -88,6 +88,12 @@ pub struct Settings {
     pub stats_cache: Duration,
     /// How often usage counters are written from memory to the database.
     pub usage_flush: Duration,
+    /// PostHog project key; empty turns analytics off.
+    pub posthog_api_key: String,
+    /// PostHog ingestion host (server events, and the browser SDK's `api_host`).
+    pub posthog_host: Url,
+    /// PostHog app host, which the browser SDK's links and toolbar open.
+    pub posthog_ui_host: String,
 }
 
 impl Default for Settings {
@@ -120,6 +126,9 @@ impl Default for Settings {
             osv_scan_interval: Duration::from_secs(3600),
             stats_cache: Duration::from_secs(60),
             usage_flush: Duration::from_secs(10),
+            posthog_api_key: String::new(),
+            posthog_host: Url::parse("https://t.sbomify.com/").expect("valid URL"),
+            posthog_ui_host: "https://us.posthog.com".to_owned(),
         }
     }
 }
@@ -134,6 +143,8 @@ impl Settings {
     }
 
     /// Settings from any variable lookup (the environment, or a map in tests).
+    // Every variable in one place, in the order the README lists them.
+    #[allow(clippy::too_many_lines)]
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let mut s = Self::default();
         let get = |key: &str| lookup(&format!("{ENV_PREFIX}{key}")).map(|v| (format!("{ENV_PREFIX}{key}"), v));
@@ -181,6 +192,16 @@ impl Settings {
         secs("OSV_SCAN_INTERVAL_SECONDS", &mut s.osv_scan_interval)?;
         secs("STATS_CACHE_SECONDS", &mut s.stats_cache)?;
         secs("USAGE_FLUSH_SECONDS", &mut s.usage_flush)?;
+        if let Some((_, v)) = get("POSTHOG_API_KEY") {
+            v.trim().clone_into(&mut s.posthog_api_key);
+        }
+        if let Some((name, v)) = get("POSTHOG_HOST") {
+            let v = if v.ends_with('/') { v } else { format!("{v}/") };
+            s.posthog_host = Url::parse(&v).map_err(|e| invalid(&name, e))?;
+        }
+        if let Some((_, v)) = get("POSTHOG_UI_HOST") {
+            v.trim_end_matches('/').clone_into(&mut s.posthog_ui_host);
+        }
         if let Some((_, v)) = get("OSV_SCANNER_PATH") {
             s.osv_scanner_path = (!v.trim().is_empty()).then(|| PathBuf::from(v));
         }

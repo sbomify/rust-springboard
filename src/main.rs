@@ -86,21 +86,35 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
     };
     match command {
         Command::Serve => {
+            use rusty_springboard::errors::component;
             resolver.spawn_worker().await.map_err(|e| e.to_string())?;
-            tokio::spawn(rusty_springboard::pages::maintain_forever(
-                resolver.store().clone(),
-                std::time::Duration::from_secs(15),
+            resolver.start_analytics(&settings).await.map_err(|e| e.to_string())?;
+            if resolver.analytics().is_some() {
+                tracing::info!(host = %settings.posthog_host, "sending analytics to PostHog");
+            }
+            tokio::spawn(component(
+                "pages",
+                rusty_springboard::pages::maintain_forever(
+                    resolver.store().clone(),
+                    std::time::Duration::from_secs(15),
+                ),
             ));
             if settings.osv_scanner_path.is_some() {
-                tokio::spawn(resolver.clone().scan_forever(settings.osv_scan_interval));
+                tokio::spawn(component(
+                    "osv",
+                    resolver.clone().scan_forever(settings.osv_scan_interval),
+                ));
             }
             if settings.signature_verification {
-                tokio::spawn(resolver.clone().recheck_keys_forever());
+                tokio::spawn(component("keys", resolver.clone().recheck_keys_forever()));
             }
             if settings.refresh_interval.is_zero() {
                 tracing::info!("scheduled refresh is off");
             } else {
-                tokio::spawn(resolver.clone().refresh_forever(settings.refresh_interval));
+                tokio::spawn(component(
+                    "refresh",
+                    resolver.clone().refresh_forever(settings.refresh_interval),
+                ));
             }
             if let Some(addr) = settings.admin_bind {
                 let admin = tokio::net::TcpListener::bind(addr)
@@ -108,19 +122,20 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
                     .map_err(|e| format!("bind admin API {addr}: {e}"))?;
                 tracing::info!(%addr, "serving the admin API");
                 let router = rusty_springboard::admin::router(resolver.clone());
-                tokio::spawn(async move {
+                tokio::spawn(component("admin", async move {
                     if let Err(e) = rusty_springboard::admin::serve(admin, router).await {
                         tracing::error!(error = %e, "admin API stopped");
                     }
-                });
+                }));
             }
             if !targets.is_empty() {
                 tracing::info!(targets = targets.len(), "polling actuator targets");
-                tokio::spawn(
+                tokio::spawn(component(
+                    "actuator",
                     resolver
                         .clone()
                         .poll_targets_forever(targets, settings.actuator_poll_interval),
-                );
+                ));
             }
             let listener = tokio::net::TcpListener::bind(settings.bind)
                 .await
@@ -236,9 +251,23 @@ fn print_queue_answer(body: &serde_json::Value) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
+    // Before anything can fail, so it is reported; kept for the life of the process.
+    let _sentry = rusty_springboard::errors::init(|name| std::env::var(name).ok());
+    {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        tracing_subscriber::registry()
+            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+            .with(tracing_subscriber::fmt::layer())
+            // `error!` becomes a Sentry event; spans become traces (when sampled).
+            .with(
+                sentry::integrations::tracing::ErrorLayer::new()
+                    .with_filter(tracing_subscriber::filter::LevelFilter::ERROR),
+            )
+            .with(sentry::integrations::tracing::SpanLayer::new())
+            .init();
+    }
     let cli = Cli::parse();
     let settings = match Settings::from_env() {
         Ok(s) => s,

@@ -29,9 +29,11 @@
 
 pub mod actuator;
 pub mod admin;
+pub mod analytics;
 pub mod app;
 pub mod blobs;
 pub mod config;
+pub mod errors;
 pub mod ingest;
 pub mod jar;
 pub mod jobs;

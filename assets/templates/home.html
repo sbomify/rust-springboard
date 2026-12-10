@@ -36,8 +36,8 @@
       <h1>SBOMs for Spring Boot applications</h1>
       <p class="lede">Since Spring Boot 3.3, builds with the CycloneDX plugin embed the application's SBOM in its jar. This server finds them in Maven repositories and running applications, validates them against their schemas, checks each jar's OpenPGP signature, scans for known vulnerabilities, and serves every SBOM over TEA.</p>
       <div class="hero-actions">
-        <a class="btn btn-navy" href="/packages">Browse packages</a>
-        <a class="btn btn-secondary" href="#tea">Query with TEA</a>
+        <a class="btn btn-navy" href="/packages" data-ph-event="hero_cta_clicked" data-ph-cta="browse_packages">Browse packages</a>
+        <a class="btn btn-secondary" href="#tea" data-ph-event="hero_cta_clicked" data-ph-cta="query_with_tea">Query with TEA</a>
       </div>
       {% include "_page_tools.html" %}
     </div>
@@ -154,7 +154,7 @@
           <p>The <a href="https://github.com/CycloneDX/transparency-exchange-api" class="link" rel="noopener">Transparency Exchange API (TEA)</a> is an open standard for discovering SBOMs. Query this server with <a href="https://pypi.org/project/libtea/" class="link" rel="noopener">tea-cli</a>:</p>
         </div>
         <div class="code">
-          <button type="button" class="copy" data-copy="tea-example">Copy</button>
+          <button type="button" class="copy" data-copy="tea-example" data-ph-event="code_copied" data-ph-snippet="tea_cli_example">Copy</button>
           <pre><code id="tea-example"><span class="c"># Install the TEA CLI</span>
 $ pip install libtea[cli]
 
@@ -176,7 +176,7 @@ $ tea-cli search-releases --id-type PURL \
           <h2>Ship SBOMs for your own releases</h2>
           <p>sbomify collects, shares and monitors SBOMs across every product you ship.</p>
         </div>
-        <a class="btn btn-secondary" href="https://sbomify.com/">Learn more</a>
+        <a class="btn btn-secondary" href="https://sbomify.com/" data-ph-event="sbomify_cta_clicked" data-ph-cta="learn_more" data-ph-placement="dashboard">Learn more</a>
       </aside>
     </div>
   </div>

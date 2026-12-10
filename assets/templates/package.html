@@ -92,7 +92,7 @@
         {% if repository_url %}
         <div>
           <dt>Maven repository</dt>
-          <dd><a href="{{ repository_url }}" class="link break" rel="noopener nofollow">{{ name }} {{ version }}</a></dd>
+          <dd><a href="{{ repository_url }}" class="link break" rel="noopener nofollow" data-ph-event="external_link_clicked" data-ph-link-type="maven">{{ name }} {{ version }}</a></dd>
         </div>
         {% endif %}
       </dl>
@@ -139,7 +139,7 @@
               </div>
             </div>
           </div>
-          <a href="{{ sbom.download_url }}" rel="nofollow" class="btn btn-navy" download>
+          <a href="{{ sbom.download_url }}" rel="nofollow" class="btn btn-navy" download data-ph-event="sbom_download_clicked" data-ph-artifact-uuid="{{ sbom.artifact_uuid }}" data-ph-component="{{ component.name }}" data-ph-sbom-format="{{ sbom.format_family }}" data-ph-sbom-valid="{{ sbom.valid }}" data-ph-jar-signed="{{ 'true' if component.signature and component.signature.status == 'verified' else 'false' }}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
             Download
           </a>
@@ -172,7 +172,7 @@
               {% for v in vulnerabilities %}
               <tr>
                 <td>
-                  <a href="{{ v.url }}" class="link mono" rel="noopener{% if not v.insights %} nofollow{% endif %}">{{ v.id }}</a>
+                  <a href="{{ v.url }}" class="link mono" rel="noopener{% if not v.insights %} nofollow{% endif %}" data-ph-event="external_link_clicked" data-ph-link-type="{{ 'insights' if v.insights else 'osv' }}">{{ v.id }}</a>
                   {% if v.summary %}<div class="vuln-summary">{{ v.summary }}</div>{% endif %}
                 </td>
                 <td><span class="tag {% if v.severity in ['critical', 'high'] %}tag-danger{% elif v.severity == 'medium' %}tag-warning{% endif %}">{{ v.severity|capitalize }}{% if v.score %} {{ v.score }}{% endif %}</span></td>
@@ -204,7 +204,7 @@ tea-cli search-releases --id-type PURL --id-value '{{ purl }}' --base-url {{ ser
         <h2>Manage SBOMs for your own releases</h2>
         <p>sbomify collects, shares and monitors SBOMs across every product you ship.</p>
       </div>
-      <a class="btn btn-secondary" href="https://sbomify.com/">Learn more</a>
+      <a class="btn btn-secondary" href="https://sbomify.com/" data-ph-event="sbomify_cta_clicked" data-ph-cta="learn_more" data-ph-placement="package_page">Learn more</a>
     </aside>
   </article>
 {% endblock %}
