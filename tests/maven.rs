@@ -441,3 +441,87 @@ async fn private_repository_with_a_token_and_without_one() {
     let coords = rusty_springboard::purl::MavenCoordinates::parse(PURL).unwrap();
     assert!(anonymous.resolver.release(&coords).await.is_err());
 }
+
+async fn snapshot_metadata(repo: &MockServer, build: &str) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let xml = format!(
+        "<metadata><versioning><snapshot><timestamp>20261201.083000</timestamp><buildNumber>{build}</buildNumber>\
+         </snapshot><snapshotVersions><snapshotVersion><extension>jar</extension>\
+         <value>1.1.0-20261201.083000-{build}</value></snapshotVersion></snapshotVersions></versioning></metadata>"
+    );
+    Mock::given(method("GET"))
+        .and(path("/maven2/com/example/demo/1.1.0-SNAPSHOT/maven-metadata.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+        .mount(repo)
+        .await;
+}
+
+#[tokio::test]
+async fn snapshots_resolve_to_their_latest_build() {
+    let repo = MockServer::start().await;
+    snapshot_metadata(&repo, "1").await;
+    let dir = "com/example/demo/1.1.0-SNAPSHOT";
+    publish(
+        &repo,
+        &format!("{dir}/demo-1.1.0-20261201.083000-1.jar"),
+        spring_boot_jar(Some(&cyclonedx("com.example", "demo", "1.1.0-SNAPSHOT"))),
+        true,
+        Duration::ZERO,
+    )
+    .await;
+    let server = start(Some(&repo), |_| {}).await;
+    let snapshot =
+        rusty_springboard::purl::MavenCoordinates::parse("pkg:maven/com.example/demo@1.1.0-SNAPSHOT").unwrap();
+    let release = server.resolver.release(&snapshot).await.unwrap().unwrap();
+    let component = &release.components[0];
+    assert_eq!(component.name, "demo-1.1.0-20261201.083000-1.jar");
+    assert!(
+        component
+            .url
+            .as_deref()
+            .unwrap()
+            .ends_with("/1.1.0-SNAPSHOT/demo-1.1.0-20261201.083000-1.jar")
+    );
+    assert_eq!(component.sboms.len(), 1);
+
+    // A timestamped build can be named directly; it lives in the -SNAPSHOT directory.
+    let pinned =
+        rusty_springboard::purl::MavenCoordinates::parse("pkg:maven/com.example/demo@1.1.0-20261201.083000-1").unwrap();
+    assert_eq!(
+        server
+            .resolver
+            .release(&pinned)
+            .await
+            .unwrap()
+            .unwrap()
+            .components
+            .len(),
+        1
+    );
+
+    // A new build: the scheduled refresh re-reads the snapshot and replaces the last build.
+    repo.reset().await;
+    snapshot_metadata(&repo, "2").await;
+    publish(
+        &repo,
+        &format!("{dir}/demo-1.1.0-20261201.083000-2.jar"),
+        spring_boot_jar(Some(&cyclonedx("com.example", "demo", "1.1.0-SNAPSHOT"))),
+        true,
+        Duration::ZERO,
+    )
+    .await;
+    assert!(server.resolver.enqueue_refresh(false, None).await.unwrap().archives >= 1);
+    let resolver = server.resolver.clone();
+    common::eventually("the new snapshot build", || {
+        let (resolver, snapshot) = (resolver.clone(), snapshot.clone());
+        async move {
+            resolver.release(&snapshot).await.ok().flatten().is_some_and(|r| {
+                r.components
+                    .iter()
+                    .any(|c| c.name == "demo-1.1.0-20261201.083000-2.jar")
+            })
+        }
+    })
+    .await;
+}

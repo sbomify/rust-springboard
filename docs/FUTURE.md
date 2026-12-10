@@ -10,7 +10,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 - **Reader connection pool.** One DuckDB connection behind a mutex is enough for index lookups; a pool of read-only connections would let reads proceed during a write.
 - **Collection history for actuator targets.** A re-poll at the same version replaces the SBOMs in place, keeping version 1. Bumping the collection version (`ARTIFACT_UPDATED`) when content changes would be more faithful to TEA.
 - **CycloneDX sidecar SBOMs** published next to jars (`<artifact>-<version>-cyclonedx.json`) by the CycloneDX Maven plugin, for projects that publish the SBOM rather than embed it.
-- **Snapshot versions**, which repositories publish under timestamped file names listed in `maven-metadata.xml`.
 - **Nested SBOMs**: SBOMs inside `BOOT-INF/lib/*.jar` dependencies.
 - **Separate API and worker processes**, as pypi-tea has. DuckDB allows one writing process, so the queue runs inside the server; scaling out would need a different database.
 - **Schema validation of XML and tag-value SBOMs** (CycloneDX XML, SPDX tag-value and RDF), and of SPDX 3. Only CycloneDX JSON 1.4–1.6 and SPDX JSON 2.2–2.3 are checked. `uniqueItems`, `iri-reference` / `idn-email` formats, and rules no schema keyword expresses (unique `bom-ref`s) aren't checked either.

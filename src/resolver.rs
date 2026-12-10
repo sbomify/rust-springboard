@@ -888,6 +888,22 @@ impl Resolver {
                 let checks: Vec<NewJob> = kinds.iter().map(NewJob::versions).collect();
                 let products = s.enqueue(&checks, jobs::PRIORITY_REFRESH, None)?;
                 let mut archives = 0;
+                // Snapshots move: a new build replaces the last under the same version.
+                let snapshots: Vec<NewJob> = if existing {
+                    Vec::new()
+                } else {
+                    s.maven_component_keys()?
+                        .iter()
+                        .filter_map(|k| MavenCoordinates::from_component_key(k))
+                        .filter(|c| {
+                            c.version
+                                .as_deref()
+                                .is_some_and(|v| v.ends_with(crate::maven::SNAPSHOT))
+                        })
+                        .map(NewJob::archive)
+                        .collect()
+                };
+                archives += s.enqueue(&snapshots, jobs::PRIORITY_REFRESH, None)?;
                 if existing {
                     let wanted: HashSet<String> = kinds.iter().map(MavenCoordinates::component_key).collect();
                     let stored: Vec<NewJob> = s
@@ -897,7 +913,7 @@ impl Resolver {
                         .filter(|c| wanted.contains(&c.unversioned().component_key()))
                         .map(NewJob::archive)
                         .collect();
-                    archives = s.enqueue(&stored, jobs::PRIORITY_REFRESH, None)?;
+                    archives += s.enqueue(&stored, jobs::PRIORITY_REFRESH, None)?;
                 }
                 Ok(RefreshCounts { products, archives })
             })

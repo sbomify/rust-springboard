@@ -89,6 +89,10 @@ pub async fn maven(
         Lookup::NotFound => return Ok(None),
         Lookup::TooLarge(reason) => component.error = Some(reason),
         Lookup::Found(mut remote) => {
+            // A snapshot's file is its latest timestamped build.
+            if let Some(file) = remote.url.rsplit('/').next().filter(|f| !f.is_empty()) {
+                file.clone_into(&mut component.name);
+            }
             component.url = Some(remote.url.clone());
             component.size = Some(remote.size);
             component.release_date = remote.last_modified;

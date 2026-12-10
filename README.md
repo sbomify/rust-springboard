@@ -97,6 +97,12 @@ Point `SPRINGBOARD_MAVEN_REPOSITORY_URL` at a Nexus or Artifactory repository an
 
 The credential goes only to URLs under the repository's base URL (same scheme, host, port and path prefix). That covers jars, range reads, checksums, `maven-metadata.xml`, POMs and `.asc` files. It never goes to a redirect target elsewhere, the keyserver, OSV or PostHog. Credentials are refused over plain `http`, except to `localhost`.
 
+### Snapshots
+
+A `-SNAPSHOT` version (`pkg:maven/com.example/orders@2.2.0-SNAPSHOT`) resolves to its latest build. That is the timestamped file the snapshot directory's `maven-metadata.xml` names (`orders-2.2.0-20261201.083000-12.jar`), or the plain `-SNAPSHOT` file in a repository that keeps only one. A build can also be named directly (`@2.2.0-20261201.083000-12`).
+
+A snapshot changes under the same version, so every scheduled refresh reads stored snapshots again, and a new build replaces the last one. Backfill and the check for new versions still list release versions only.
+
 ### Signature verification
 
 Maven Central requires an OpenPGP signature beside every file it publishes (`<file>.asc`). rusty-springboard checks the signature of every stored jar, and of its `.pom`. This is the Maven counterpart of pypi-tea's PEP 740 attestations.
