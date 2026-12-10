@@ -186,6 +186,46 @@ pub struct SbomRecord {
     /// When this version was stored; `None` for one stored with its component (`first_seen`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Seconds>,
+    /// What the artifact is: an SBOM found upstream, or the vulnerability report this server makes
+    /// from scanning them.
+    #[serde(default, skip_serializing_if = "ArtifactKind::is_bom")]
+    pub kind: ArtifactKind,
+}
+
+/// What an artifact is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    /// An SBOM, as found in a jar, beside it, or served by an actuator.
+    #[default]
+    Bom,
+    /// A CycloneDX vulnerability report (VDR) of the component's SBOMs, made by this server from its
+    /// OSV scans (TEA artifact type `VULNERABILITIES`).
+    Vulnerabilities,
+}
+
+impl ArtifactKind {
+    /// Whether it is an SBOM.
+    #[must_use]
+    pub fn is_bom(&self) -> bool {
+        *self == Self::Bom
+    }
+
+    /// Stored spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bom => "bom",
+            Self::Vulnerabilities => "vulnerabilities",
+        }
+    }
+}
+
+impl ComponentRecord {
+    /// Its SBOMs, without the vulnerability report.
+    pub fn boms(&self) -> impl Iterator<Item = &SbomRecord> {
+        self.sboms.iter().filter(|s| s.kind.is_bom())
+    }
 }
 
 impl SbomRecord {

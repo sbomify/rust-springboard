@@ -42,10 +42,14 @@ pub fn artifact(component: &ComponentRecord, sbom: &SbomRecord) -> Artifact {
     let mut format = ArtifactFormat::new(sbom.media_type.clone());
     format.checksums = checksum(ChecksumAlgorithm::Sha256.as_str(), &sbom.sha256).map(|c| vec![c]);
     format.description = validation_note(sbom);
+    let kind = match sbom.kind {
+        crate::models::ArtifactKind::Bom => ArtifactType::Bom,
+        crate::models::ArtifactKind::Vulnerabilities => ArtifactType::Vulnerabilities,
+    };
     let mut artifact = Artifact::new(
         ArtifactId::from_uuid(sbom.uuid),
         sbom.version,
-        ArtifactType::Bom,
+        kind,
         timestamp(sbom.created.unwrap_or(component.first_seen)),
         vec![format],
     );
@@ -128,6 +132,7 @@ fn collection(
         None => CollectionUpdateReasonType::InitialRelease,
         Some("ARTIFACT_ADDED") => CollectionUpdateReasonType::ArtifactAdded,
         Some("ARTIFACT_REMOVED") => CollectionUpdateReasonType::ArtifactRemoved,
+        Some("VEX_UPDATED") => CollectionUpdateReasonType::VexUpdated,
         Some(_) => CollectionUpdateReasonType::ArtifactUpdated,
     };
     Collection::new(

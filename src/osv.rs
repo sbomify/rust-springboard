@@ -681,6 +681,83 @@ pub async fn scan(
     Ok(results)
 }
 
+/// The path (and name) of a component's vulnerability report artifact.
+pub const REPORT_PATH: &str = "vulnerabilities.cdx.json";
+
+/// A CycloneDX 1.6 vulnerability report (VDR) of `findings` in the component `subject` (its
+/// name, version and PURL): each finding with its source, aliases, CVSS rating, summary, fix and the
+/// package it affects. Deterministic (no timestamps, sorted), so the same findings make the same
+/// bytes and the artifact keeps its version until they change.
+#[must_use]
+pub fn report(name: &str, version: &str, purl: &str, findings: &[Finding]) -> Vec<u8> {
+    let mut findings = findings.to_vec();
+    sort_findings(&mut findings);
+    findings.dedup_by(|a, b| a.id == b.id && a.package == b.package && a.version == b.version);
+    let package_ref = |f: &Finding| f.purl.clone().unwrap_or_else(|| format!("{}@{}", f.package, f.version));
+    let mut components: Vec<serde_json::Value> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for f in &findings {
+        let reference = package_ref(f);
+        if seen.insert(reference.clone()) {
+            let mut c = serde_json::json!({
+                "type": "library", "bom-ref": reference, "name": f.package, "version": f.version,
+            });
+            if let Some(p) = &f.purl {
+                c["purl"] = serde_json::json!(p);
+            }
+            components.push(c);
+        }
+    }
+    let vulnerabilities: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            let source = if f.id.starts_with("CVE-") {
+                serde_json::json!({"name": "NVD", "url": format!("https://nvd.nist.gov/vuln/detail/{}", f.id)})
+            } else {
+                serde_json::json!({"name": "OSV", "url": format!("https://osv.dev/vulnerability/{}", f.id)})
+            };
+            let mut v = serde_json::json!({
+                "bom-ref": format!("{}#{}", f.id, package_ref(f)),
+                "id": f.id,
+                "source": source,
+                "affects": [{"ref": package_ref(f)}],
+            });
+            if !f.aliases.is_empty() {
+                v["references"] = f
+                    .aliases
+                    .iter()
+                    .map(|a| serde_json::json!({"id": a, "source": {"name": "OSV", "url": format!("https://osv.dev/vulnerability/{a}")}}))
+                    .collect();
+            }
+            if let Some(score) = f.score {
+                let severity = if f.severity == "unknown" { "unknown" } else { f.severity.as_str() };
+                v["ratings"] = serde_json::json!([{"score": score, "severity": severity, "method": "other"}]);
+            }
+            if let Some(summary) = &f.summary {
+                v["description"] = serde_json::json!(summary);
+            }
+            if !f.fixed.is_empty() {
+                v["recommendation"] =
+                    serde_json::json!(format!("Upgrade {} to {}", f.package, f.fixed.join(" or ")));
+            }
+            v
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "tools": {"components": [{"type": "application", "name": "rusty-springboard"}]},
+            "component": {"type": "application", "bom-ref": purl, "name": name, "version": version, "purl": purl},
+            "properties": [{"name": "rusty-springboard:source", "value": "osv-scanner scan of the component's SBOMs"}],
+        },
+        "components": components,
+        "vulnerabilities": vulnerabilities,
+    });
+    serde_json::to_vec_pretty(&doc).unwrap_or_default()
+}
+
 /// Copy a stored SBOM to `dest`, streamed and verified, never in memory. `Ok(false)` if it is no
 /// longer stored. Blocking.
 pub fn export_blob(blobs: &BlobStore, sha256: &str, dest: &Path) -> Result<bool, String> {

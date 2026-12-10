@@ -367,9 +367,9 @@ fn page_context(release: &ReleaseRecord, scans: &HashMap<String, StoredScan>, ro
     let (mut total, mut scanned) = (0usize, 0usize);
     let mut scanned_at: Vec<Seconds> = Vec::new();
     let mut scanners = std::collections::BTreeSet::new();
-    for c in release.components.iter().filter(|c| !c.sboms.is_empty()) {
+    for c in release.components.iter().filter(|c| c.boms().next().is_some()) {
         let mut sboms = Vec::new();
-        for s in &c.sboms {
+        for s in c.boms() {
             let family = s.format.split('/').next().unwrap_or_default().to_owned();
             formats.insert(family.clone());
             total += 1;
@@ -521,7 +521,7 @@ async fn package(
     let Ok(coords) = MavenCoordinates::parse(&format!("{product}@{}", utf8_percent_encode(&version, MD_URL))) else {
         return not_found(&state, is_page);
     };
-    let Some(release) = release.filter(|r| r.components.iter().any(|c| !c.sboms.is_empty())) else {
+    let Some(release) = release.filter(|r| r.components.iter().any(|c| c.boms().next().is_some())) else {
         let key = coords.component_key();
         if store.call(move |s| s.is_queued(&key)).await.unwrap_or(false) {
             return pending(&state, is_page);
@@ -544,7 +544,7 @@ async fn render_release(state: &AppState, release: ReleaseRecord, kind: Twin) ->
     let digests: Vec<String> = release
         .components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(|s| s.sha256.clone()))
+        .flat_map(|c| c.boms().map(|s| s.sha256.clone()))
         .collect();
     let scans = match store.call(move |s| s.osv_scans(&digests)).await {
         Ok(s) => s,
@@ -954,7 +954,7 @@ async fn release_page(State(state): State<AppState>, Path(id): Path<String>) -> 
         })
         .await;
     match found {
-        Ok(Some(release)) if release.components.iter().any(|c| !c.sboms.is_empty()) => {
+        Ok(Some(release)) if release.components.iter().any(|c| c.boms().next().is_some()) => {
             // A Maven release's canonical page is under /package.
             if MavenCoordinates::parse(&release.product_purl).is_ok()
                 && let Some(path) = package_path(&release.product_purl, &release.version)

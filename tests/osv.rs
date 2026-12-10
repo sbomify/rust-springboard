@@ -102,7 +102,10 @@ fn main() {
     if let Some(mode) = stem.strip_prefix(STAND_IN) {
         std::process::exit(act_as_scanner(mode));
     }
-    let tests: [(&str, Test); 2] = [
+    let tests: [(&str, Test); 3] = [
+        ("findings_are_a_tea_vulnerabilities_artifact", || {
+            Box::pin(findings_are_a_tea_vulnerabilities_artifact())
+        }),
         ("scans_store_findings_by_sbom", || {
             Box::pin(scans_store_findings_by_sbom())
         }),
@@ -264,4 +267,64 @@ async fn an_unavailable_scanner_records_nothing() {
         server.resolver.scan_vulnerabilities(None, false).await,
         Err(ScanError::Disabled)
     ));
+}
+
+async fn findings_are_a_tea_vulnerabilities_artifact() {
+    use libtea_core::enums::{ArtifactType, CollectionUpdateReasonType};
+    let tools = tempfile::tempdir().unwrap();
+    let scanner = stand_in(tools.path(), "ok");
+    let repo = MockServer::start().await;
+    let server = start(Some(&repo), |s| s.osv_scanner_path = Some(scanner.clone())).await;
+    stored(&repo, &server, "vulnerable", "app-VULNERABLE").await;
+    let service = server.service();
+    let found = service
+        .discover_identifier(None, Some("pkg:maven/com.example/vulnerable@1.0.0"))
+        .await
+        .unwrap();
+    let before = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(before.latest_collection.version, 1);
+    assert_eq!(before.latest_collection.artifacts.len(), 1);
+
+    server.resolver.scan_vulnerabilities(None, false).await.unwrap();
+    let after = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(after.latest_collection.version, 2);
+    assert_eq!(
+        after.latest_collection.update_reason.reason_type,
+        CollectionUpdateReasonType::VexUpdated
+    );
+    let report = after
+        .latest_collection
+        .artifacts
+        .iter()
+        .find(|a| a.artifact_type == ArtifactType::Vulnerabilities)
+        .expect("a VULNERABILITIES artifact");
+    let url = format!("{}/artifact/{}/latest/download", server.base(), report.uuid);
+    let body = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["vulnerabilities"][0]["id"], "CVE-2022-1471");
+    assert_eq!(
+        doc["vulnerabilities"][0]["affects"][0]["ref"],
+        "pkg:maven/org.yaml/snakeyaml@1.33"
+    );
+    assert_eq!(
+        doc["vulnerabilities"][0]["recommendation"],
+        "Upgrade org.yaml:snakeyaml to 2.0"
+    );
+    // It is a valid CycloneDX 1.6 document.
+    let validation =
+        rusty_springboard::validate::validate("CycloneDX/1.6", "application/vnd.cyclonedx+json", body.as_ref());
+    assert_eq!(validation.as_flag(), Some(true), "{:?}", validation.error());
+
+    // The same findings again: nothing changes.
+    server.resolver.scan_vulnerabilities(None, true).await.unwrap();
+    let again = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(again.latest_collection, after.latest_collection);
+    // It isn't an SBOM: not on the pages' SBOM list, not scanned itself.
+    let json = report_json(&server).await;
+    assert_eq!(json["sbom_count"], 1);
+}
+
+async fn report_json(server: &common::TestServer) -> Value {
+    let url = format!("{}/package/com.example/vulnerable/1.0.0.json", server.root);
+    serde_json::from_slice(&reqwest::get(url).await.unwrap().bytes().await.unwrap()).unwrap()
 }

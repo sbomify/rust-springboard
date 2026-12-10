@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS sboms (
     validation_error VARCHAR
 );
 CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);
+-- 'bom' or 'vulnerabilities' (models::ArtifactKind); only SBOMs are scanned, listed and counted.
+ALTER TABLE sboms ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'bom';
 CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);
 CREATE TABLE IF NOT EXISTS entities (
     uuid VARCHAR PRIMARY KEY,
@@ -274,6 +276,20 @@ fn artifact_map(sboms: &[SbomRecord]) -> HashMap<Uuid, &str> {
     sboms.iter().map(|s| (s.uuid, s.sha256.as_str())).collect()
 }
 
+/// `reason`, or `VEX_UPDATED` when the only artifacts that changed are vulnerability reports.
+fn vex_or(reason: &'static str, before: &[SbomRecord], after: &[SbomRecord]) -> &'static str {
+    let changed = |a: &[SbomRecord], b: &[SbomRecord]| {
+        a.iter()
+            .filter(|s| !b.iter().any(|t| t.uuid == s.uuid && t.sha256 == s.sha256))
+            .all(|s| !s.kind.is_bom())
+    };
+    if changed(before, after) && changed(after, before) {
+        "VEX_UPDATED"
+    } else {
+        reason
+    }
+}
+
 /// Why a set of artifacts became another, as a TEA update reason; `None` if it didn't change.
 fn change_reason(before: &HashMap<Uuid, &str>, after: &HashMap<Uuid, &str>) -> Option<&'static str> {
     if before == after {
@@ -301,6 +317,12 @@ fn carry_over(c: &Connection, component: &ComponentRecord, at: Seconds) -> Resul
     let Some(previous) = previous_component(c, &component.key)? else {
         return Ok(component);
     };
+    // The vulnerability report is derived: a re-read of the archive keeps it until the next scan.
+    if component.sboms.iter().all(|s| s.kind.is_bom()) {
+        component
+            .sboms
+            .extend(previous.sboms.iter().filter(|s| !s.kind.is_bom()).cloned());
+    }
     component.first_seen = previous.first_seen;
     // The signature of the same file still holds until it is checked again.
     if component.signature.is_none() {
@@ -308,7 +330,7 @@ fn carry_over(c: &Connection, component: &ComponentRecord, at: Seconds) -> Resul
     }
     let before = artifact_map(&previous.sboms);
     let after = artifact_map(&component.sboms);
-    let Some(reason) = change_reason(&before, &after) else {
+    let Some(reason) = change_reason(&before, &after).map(|r| vex_or(r, &previous.sboms, &component.sboms)) else {
         // Unchanged: same versions.
         component.collection = previous.collection.clone();
         for s in &mut component.sboms {
@@ -489,7 +511,7 @@ fn contribution(c: &Connection, product_purl: &str, version: &str) -> Result<(To
         let component = decode_record(&json)?;
         add(
             "components",
-            if component.sboms.is_empty() {
+            if component.boms().next().is_none() {
                 "without_sbom"
             } else {
                 "with_sbom"
@@ -498,7 +520,7 @@ fn contribution(c: &Connection, product_purl: &str, version: &str) -> Result<(To
         if let Some(sig) = &component.signature {
             add("signature", sig.jar.name());
         }
-        for s in &component.sboms {
+        for s in component.boms() {
             has_sbom = true;
             add("sbom_format", &s.format);
             add(
@@ -681,8 +703,16 @@ impl Store {
                 .chain(component.sboms.iter())
                 .map(|s| (s.uuid, s.sha256.as_str()))
                 .collect();
+            let all_before: Vec<SbomRecord> = release_components.iter().flat_map(|c| c.sboms.clone()).collect();
+            let all_after: Vec<SbomRecord> = release_components
+                .iter()
+                .filter(|c| c.key != component.key)
+                .flat_map(|c| c.sboms.clone())
+                .chain(component.sboms.iter().cloned())
+                .collect();
             if !release_components.is_empty()
-                && let Some(reason) = change_reason(&release_before, &release_after)
+                && let Some(reason) =
+                    change_reason(&release_before, &release_after).map(|r| vex_or(r, &all_before, &all_after))
             {
                 let owner = release_uuid.to_string();
                 let current = release_collection(&tx, &owner)?;
@@ -756,16 +786,22 @@ impl Store {
                     ])?;
                 }
                 let mut sbom = tx.prepare(
-                    "INSERT INTO sboms (uuid, component_key, media_type, blob, path, format, valid, validation_error)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    "INSERT INTO sboms (uuid, component_key, media_type, blob, path, format, valid, validation_error, kind)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 )?;
                 for s in &component.sboms {
                     let uuid = s.uuid.to_string();
-                    let Some(blob) = staged.remove(&s.uuid) else {
-                        return Err(StoreError::Decode(format!("no content for SBOM {}", s.path)));
+                    // Content arrives staged, unless it is stored already (a vulnerability report
+                    // carried over from the last save).
+                    let sha256 = match staged.remove(&s.uuid) {
+                        Some(blob) => {
+                            let sha256 = blob.sha256.clone();
+                            blob_store.persist(blob)?;
+                            sha256
+                        }
+                        None if blob_store.contains(&s.sha256)? => s.sha256.clone(),
+                        None => return Err(StoreError::Decode(format!("no content for SBOM {}", s.path))),
                     };
-                    let sha256 = blob.sha256.clone();
-                    blob_store.persist(blob)?;
                     sbom.execute(params![
                         uuid,
                         component.key,
@@ -774,7 +810,8 @@ impl Store {
                         s.path,
                         s.format,
                         s.valid,
-                        s.validation_error
+                        s.validation_error,
+                        s.kind.as_str()
                     ])?;
                     entity.execute(params![
                         uuid,
@@ -1312,7 +1349,7 @@ impl Store {
         self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT s.blob, any_value(s.media_type) FROM sboms s LEFT JOIN osv_scans o ON o.sha256 = s.blob
-                 WHERE o.sha256 IS NULL OR o.scanned_at < $1
+                 WHERE s.kind = 'bom' AND (o.sha256 IS NULL OR o.scanned_at < $1)
                  GROUP BY s.blob ORDER BY min(coalesce(o.scanned_at, 0)), s.blob LIMIT $2",
             )?
             .query_map(params![cutoff, limit.map_or(i64::MAX, sql_limit)], |r| {
@@ -1359,6 +1396,21 @@ impl Store {
             tx.commit()?;
             self.changed();
             Ok(())
+        })
+    }
+
+    /// The components (keys) with an SBOM whose content is one of `sha256s`.
+    pub fn components_with_sboms(&self, sha256s: &[String]) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt =
+                c.prepare_cached("SELECT DISTINCT component_key FROM sboms WHERE blob = $1 AND kind = 'bom'")?;
+            let mut keys = std::collections::BTreeSet::new();
+            for sha in sha256s {
+                for key in stmt.query_map(params![sha], |r| r.get::<_, String>(0))? {
+                    keys.insert(key?);
+                }
+            }
+            Ok(keys.into_iter().collect())
         })
     }
 
@@ -1426,7 +1478,7 @@ impl Store {
                      FROM releases r
                      JOIN products p ON p.purl = r.product_purl
                      JOIN components c ON c.release_pos = r.pos
-                     JOIN sboms s ON s.component_key = c.key
+                     JOIN sboms s ON s.component_key = c.key AND s.kind = 'bom'
                      GROUP BY r.pos, r.product_purl, r.version, p.name
                  )
                  SELECT '', row_number() OVER (ORDER BY name, rpos), product_purl, version, name,
@@ -1514,7 +1566,7 @@ impl Store {
                             count(*) AS sboms,
                             string_agg(coalesce(o.error, '') || ':' || coalesce(md5(o.findings), '-'), '|'
                                        ORDER BY s.uuid) AS found
-                     FROM components c JOIN sboms s ON s.component_key = c.key
+                     FROM components c JOIN sboms s ON s.component_key = c.key AND s.kind = 'bom'
                      LEFT JOIN osv_scans o ON o.sha256 = s.blob
                      GROUP BY c.release_pos
                  )
@@ -1879,6 +1931,7 @@ mod tests {
                     validation_error: (i % 2 == 1).then(|| "/: required property \"x\" is missing".to_owned()),
                     version: 1,
                     created: None,
+                    kind: crate::models::ArtifactKind::Bom,
                 }
             })
             .collect();

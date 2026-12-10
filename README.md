@@ -169,6 +169,11 @@ The server scans every stored SBOM for known vulnerabilities with [osv-scanner](
 
 The findings are served at `GET /vulnerabilities?purl=pkg:maven/<group>/<artifact>@<version>`, a non-TEA endpoint, per SBOM of the release. An SBOM that hasn't been scanned yet has `"scan": null`. It doesn't claim there's nothing to find.
 
+**Over TEA.** Each scanned component also gets a `VULNERABILITIES` artifact (TEA's artifact type for this): a CycloneDX 1.6 vulnerability report of its SBOMs' findings, `vulnerabilities.cdx.json`, made by this server.
+- **Contents.** Each finding has its source (NVD for a CVE, otherwise OSV), aliases, CVSS rating, summary, the package it affects, and the version that fixes it.
+- **Versioning.** The report carries no timestamps, so a rescan with the same findings changes nothing. New or resolved findings make a new artifact version and a new collection version, with reason `VEX_UPDATED`.
+- **Not an SBOM.** The report is never scanned, counted or listed as an SBOM. It is in TEA collections and downloads only.
+
 ### Configuration
 
 All settings are environment variables with the `SPRINGBOARD_` prefix:

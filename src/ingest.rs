@@ -51,6 +51,7 @@ fn sbom_record(key: &str, path: &str, inspection: &Inspection, staged: &StagedBl
         validation_error: inspection.validation.error().map(str::to_owned),
         version: 1,
         created: None,
+        kind: crate::models::ArtifactKind::Bom,
     }
 }
 

@@ -377,7 +377,7 @@ async fn resolve_purl(state: &AppState, value: &str) -> ApiResult<Option<(Releas
         value,
         found
             .as_ref()
-            .map(|(_, components)| components.iter().any(|c| !c.sboms.is_empty())),
+            .map(|(_, components)| components.iter().any(|c| c.boms().next().is_some())),
     );
     Ok(found)
 }
@@ -393,7 +393,7 @@ fn lookup_event(
     let version = purl::version_of(purl);
     let reason = match result {
         Ok(Some((_, components))) => {
-            let sboms: Vec<&SbomRecord> = components.iter().flat_map(|c| c.sboms.iter()).collect();
+            let sboms: Vec<&SbomRecord> = components.iter().flat_map(ComponentRecord::boms).collect();
             let mut formats: Vec<&str> = sboms
                 .iter()
                 .map(|s| s.format.split('/').next().unwrap_or_default())
@@ -566,12 +566,12 @@ async fn vulnerabilities(State(state): State<AppState>, Query(params): Params) -
     };
     let digests: Vec<String> = components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(|s| s.sha256.clone()))
+        .flat_map(|c| c.boms().map(|s| s.sha256.clone()))
         .collect();
     let scans = state.resolver.store().call(move |s| s.osv_scans(&digests)).await?;
     let sboms: Vec<Value> = components
         .iter()
-        .flat_map(|c| c.sboms.iter().map(move |s| (c, s)))
+        .flat_map(|c| c.boms().map(move |s| (c, s)))
         .map(|(c, s)| {
             json!({
                 "component": c.name,

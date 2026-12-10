@@ -843,10 +843,12 @@ impl Resolver {
             summary.vulnerable += results.iter().filter(|(_, r)| !r.findings.is_empty()).count() as u64;
             summary.unreadable += results.iter().filter(|(_, r)| r.error.is_some()).count() as u64;
             let s = scanner.clone();
+            let scanned: Vec<String> = results.iter().map(|(sha, _)| sha.clone()).collect();
             self.0
                 .store
                 .call(move |st| st.save_osv_scans(&s, now(), &results))
                 .await?;
+            self.update_reports(scanned).await?;
         }
         summary.pruned = self.0.store.call(Store::prune_osv_scans).await? as u64;
         if summary.scanned > 0 {
@@ -858,6 +860,72 @@ impl Resolver {
             );
         }
         Ok(summary)
+    }
+
+    /// Remake the vulnerability report of every component with an SBOM among `sha256s`, from the
+    /// scans of all its SBOMs, and store it as the component's `VULNERABILITIES` artifact. An
+    /// unchanged report changes nothing; a changed one is a new collection version (`VEX_UPDATED`).
+    async fn update_reports(&self, sha256s: Vec<String>) -> Result<(), StoreError> {
+        let keys = self.0.store.call(move |s| s.components_with_sboms(&sha256s)).await?;
+        for key in keys {
+            let k = key.clone();
+            let found = self
+                .0
+                .store
+                .call(move |s| {
+                    let Some(release) = s.release_of_component(&k)? else {
+                        return Ok(None);
+                    };
+                    let Some(component) = release.components.iter().find(|c| c.key == k).cloned() else {
+                        return Ok(None);
+                    };
+                    let digests: Vec<String> = component.boms().map(|b| b.sha256.clone()).collect();
+                    let scans = s.osv_scans(&digests)?;
+                    Ok(Some((release.product_purl, release.product_name, component, scans)))
+                })
+                .await?;
+            let Some((product_purl, product_name, component, scans)) = found else {
+                continue;
+            };
+            if scans.is_empty() {
+                continue;
+            }
+            let findings: Vec<osv::Finding> = scans.values().flat_map(|s| s.findings.clone()).collect();
+            let content = osv::report(&component.name, &component.version, &component.purl, &findings);
+            let blobs = self.0.store.blobs().clone();
+            let staged = tokio::task::spawn_blocking(move || blobs.stage(&content))
+                .await
+                .map_err(|e| StoreError::Task(e.to_string()))??;
+            let record = crate::models::SbomRecord {
+                uuid: crate::uuids::artifact(&component.key, osv::REPORT_PATH),
+                path: osv::REPORT_PATH.to_owned(),
+                format: "CycloneDX/1.6".to_owned(),
+                media_type: crate::sbom_format::CYCLONEDX_JSON.to_owned(),
+                sha256: staged.sha256.clone(),
+                size: staged.size,
+                valid: None,
+                validation_error: None,
+                version: 1,
+                created: None,
+                kind: crate::models::ArtifactKind::Vulnerabilities,
+            };
+            if component
+                .sboms
+                .iter()
+                .any(|s| s.uuid == record.uuid && s.sha256 == record.sha256)
+            {
+                continue;
+            }
+            let mut updated = component.clone();
+            updated.sboms.retain(|s| s.kind.is_bom());
+            let uuid = record.uuid;
+            updated.sboms.push(record);
+            self.0
+                .store
+                .call(move |s| s.save_component(&product_purl, &product_name, &updated, vec![(uuid, staged)]))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Whether vulnerability scanning is on.
