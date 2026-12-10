@@ -164,6 +164,9 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_OSV_SCAN_INTERVAL_SECONDS` | `3600` | How often the server looks for SBOMs due a scan |
 | `SPRINGBOARD_STATS_CACHE_SECONDS` | `60` | How long `/stats` responses are cached |
 | `SPRINGBOARD_USAGE_FLUSH_SECONDS` | `10` | How often usage counters are written from memory to the database |
+| `SPRINGBOARD_POSTHOG_API_KEY` | empty | PostHog project key; empty turns analytics off ([Analytics](#analytics)) |
+| `SPRINGBOARD_POSTHOG_HOST` | `https://t.sbomify.com` | PostHog ingestion host (sbomify's PostHog reverse proxy) |
+| `SPRINGBOARD_POSTHOG_UI_HOST` | `https://us.posthog.com` | PostHog app host, which the browser SDK's links and toolbar open |
 | `SPRINGBOARD_ADMIN_BIND` | `127.0.0.1:8001` | Listen address of the admin API used by `rusty-springboard queue`; must be loopback; empty turns it off |
 
 Logging follows `RUST_LOG` (default `info`).
@@ -257,6 +260,40 @@ The home page `/` is a live dashboard. It shows coverage, SBOM formats, schema v
 - **O(1).** Catalog totals are running counters, updated in the same transaction as each stored release or signature result. So `/stats` costs the same however large the catalog is.
 - **Usage.** Usage is counted in memory and written in one transaction every `SPRINGBOARD_USAGE_FLUSH_SECONDS`, so counting never waits for the database writer. A failed write is retried at the next flush.
 - **Caching.** Responses are cached for `SPRINGBOARD_STATS_CACHE_SECONDS`.
+
+## Analytics and error tracking
+
+### Analytics
+
+With `SPRINGBOARD_POSTHOG_API_KEY` set, the server sends usage events to [PostHog](https://posthog.com), so we can see how the service is used. It's off by default. pypi-tea ships sbomify's key as its default; set it here in the deployment.
+
+Nobody signs in, so events are anonymous and create no person profiles. On the server, a client's id is a keyed hash of its IP and User-Agent that changes daily. The key is a random salt kept in the database. Neither the IP nor the User-Agent is sent; only the client family and version parsed from the User-Agent (`libtea`, `curl`, `java`, `browser`, ...) are. The IP is the first `X-Forwarded-For` entry behind a proxy.
+
+Events are queued in memory and uploaded in batches by a background task. A full queue drops events, and a failed upload is logged and dropped, so analytics can never fail or slow a request.
+
+| Event | Sent by | Properties |
+|---|---|---|
+| `tea_api_called` | API | `endpoint`, `status_code`, `versioned_url`, `duration_ms`, `client`, `client_version`, `path` |
+| `sbom_lookup` | API | `package`, `version`, `classifier`, `type`, `has_sbom`, `component_count`, `sbom_count`, `sbom_formats`, `has_invalid_sbom`, `signed` |
+| `sbom_lookup_failed` | API | `reason`: `invalid_purl`, `unversioned`, `unsupported_tei`, `not_found`, `pending`, `overloaded`, `upstream_error`; plus `package`, `version` |
+| `sbom_downloaded` | API | `artifact_uuid`, `package`, `version`, `media_type`, `size_bytes` |
+| `release_indexed` | queue | Only releases indexed because someone looked them up: `package`, `version`, `archive`, `in_repository`, `has_sbom`, `sbom_count`, `sbom_formats`, `attempts`, `duration_ms` |
+| `$pageview`, `$pageleave` | browser | Tagged with `page_type` (`dashboard`, `package`, `package_list`, `not_found`, `package_pending`) and the page's `package`, `version`, `sbom_formats`, `signed` or `filter_format` / `page` |
+| `sbomify_cta_clicked` | browser | Clicks through to sbomify: `cta` is `start_free`, `learn_more`, `product` or `sign_in`; `placement` |
+| `sbom_download_clicked`, `package_clicked`, `package_list_filtered`, `package_list_paginated`, `hero_cta_clicked`, `code_copied`, `page_tool_used`, `external_link_clicked`, `nav_clicked` | browser | From `data-ph-*` attributes on the clicked element |
+
+Pages and SBOM downloads are mostly answered by the edge cache, so their server-side events only count cache misses. The browser events cover what visitors do on the site. To tag a new element, give it `data-ph-event="name"` and a `data-ph-<property>` attribute for each property.
+
+### Error tracking
+
+Error tracking uses Sentry's own variables. `error!` logs become Sentry events. Every event carries a `component` tag: `api` for requests, or the background task's name (`queue`, `refresh`, `osv`, `keys`, `pages`, `usage`, `actuator`, `admin`).
+
+| Variable | Default | Description |
+|---|---|---|
+| `SENTRY_DSN` | unset | Sentry DSN; unset turns error tracking off |
+| `SENTRY_ENVIRONMENT` | `production` | Sentry environment name |
+| `SENTRY_TRACES_SAMPLE_RATE` | `0.01` | Share of requests sent as performance traces |
+| `SENTRY_SEND_DEFAULT_PII` | `false` | Attach request headers and client IPs to events |
 
 ## TEA endpoints
 

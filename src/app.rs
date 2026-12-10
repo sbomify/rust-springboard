@@ -50,11 +50,12 @@ impl AppState {
     #[must_use]
     pub fn new(resolver: Resolver, settings: Settings) -> Self {
         let usage = Arc::new(crate::stats::Usage::default());
-        tokio::spawn(
+        tokio::spawn(crate::errors::component(
+            "usage",
             usage
                 .clone()
                 .flush_forever(resolver.store().clone(), settings.usage_flush),
-        );
+        ));
         Self {
             stats_cache: Arc::new(crate::stats::Cache::new(settings.stats_cache)),
             resolver,
@@ -67,10 +68,12 @@ impl AppState {
 /// The full router.
 pub fn router(state: AppState) -> Router {
     let timeout = state.settings.request_timeout;
-    let api = api_routes().route_layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::stats::count_endpoint,
-    ));
+    let api = api_routes()
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::stats::count_endpoint,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), track_api_call));
     Router::new()
         .route("/.well-known/tea", get(well_known))
         .route("/healthz", get(healthz))
@@ -86,6 +89,9 @@ pub fn router(state: AppState) -> Router {
             timeout,
         ))
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        // Each request gets its own Sentry hub and, when traced, a transaction named by its route.
+        .layer(sentry::integrations::tower::SentryHttpLayer::new().enable_transaction())
+        .layer(sentry::integrations::tower::NewSentryLayer::<axum::extract::Request>::new_from_top())
 }
 
 fn api_routes() -> Router<AppState> {
@@ -362,7 +368,11 @@ const RELEASE_SORT_FIELDS: &[&str] = &["createdDate", "releaseDate", "version"];
 /// The release a versioned PURL names, and the components it selects: the one archive a `classifier`
 /// or `type` qualifier names, otherwise all of them. `None` when there is no such release.
 async fn resolve_purl(state: &AppState, value: &str) -> ApiResult<Option<(ReleaseRecord, Vec<ComponentRecord>)>> {
-    let found = resolve_purl_uncounted(state, value).await?;
+    let result = resolve_purl_uncounted(state, value).await;
+    if let Some(a) = state.resolver.analytics() {
+        lookup_event(a, value, &result);
+    }
+    let found = result?;
     state.usage.query(
         value,
         found
@@ -370,6 +380,57 @@ async fn resolve_purl(state: &AppState, value: &str) -> ApiResult<Option<(Releas
             .map(|(_, components)| components.iter().any(|c| !c.sboms.is_empty())),
     );
     Ok(found)
+}
+
+/// `sbom_lookup`, or `sbom_lookup_failed` with why.
+fn lookup_event(
+    a: &crate::analytics::Analytics,
+    purl: &str,
+    result: &ApiResult<Option<(ReleaseRecord, Vec<ComponentRecord>)>>,
+) {
+    let coords = MavenCoordinates::parse(purl).ok();
+    let package = purl::unversioned(purl).to_owned();
+    let version = purl::version_of(purl);
+    let reason = match result {
+        Ok(Some((_, components))) => {
+            let sboms: Vec<&SbomRecord> = components.iter().flat_map(|c| c.sboms.iter()).collect();
+            let mut formats: Vec<&str> = sboms
+                .iter()
+                .map(|s| s.format.split('/').next().unwrap_or_default())
+                .collect();
+            formats.sort_unstable();
+            formats.dedup();
+            a.capture(
+                "sbom_lookup",
+                json!({
+                    "package": package,
+                    "version": version,
+                    "classifier": coords.as_ref().and_then(|c| c.classifier.clone()),
+                    "type": coords.as_ref().map(|c| c.packaging.clone()),
+                    "has_sbom": !sboms.is_empty(),
+                    "component_count": components.len(),
+                    "sbom_count": sboms.len(),
+                    "sbom_formats": formats,
+                    "has_invalid_sbom": sboms.iter().any(|s| s.valid == Some(false)),
+                    "signed": components.iter().any(|c| c.signature.as_ref().is_some_and(|s| {
+                        matches!(s.jar, crate::signatures::SignatureStatus::Verified { .. })
+                    })),
+                }),
+            );
+            return;
+        }
+        Ok(None) if version.is_none() => "unversioned",
+        Ok(None) if !purl.starts_with("pkg:") => "invalid_purl",
+        Ok(None) => "not_found",
+        Err(ApiError::Unavailable(m)) if m.contains("too many") => "overloaded",
+        Err(ApiError::Unavailable(m)) if m.contains("being resolved") => "pending",
+        Err(ApiError::Unavailable(_)) => "upstream_error",
+        Err(_) => "error",
+    };
+    a.capture(
+        "sbom_lookup_failed",
+        json!({"reason": reason, "package": package, "version": version}),
+    );
 }
 
 async fn resolve_purl_uncounted(
@@ -535,7 +596,15 @@ async fn discovery(State(state): State<AppState>, Query(params): Params) -> ApiR
         (Some(tei), None) => {
             let tei = Tei::parse(tei).map_err(|_| ApiError::invalid("not a valid TEI"))?;
             // Only purl TEIs name something this server can look up.
-            let purl = tei.purl().ok_or_else(ApiError::unknown)?;
+            let Some(purl) = tei.purl() else {
+                if let Some(a) = state.resolver.analytics() {
+                    a.capture(
+                        "sbom_lookup_failed",
+                        json!({"reason": "unsupported_tei", "source": "discovery"}),
+                    );
+                }
+                return Err(ApiError::unknown());
+            };
             purl.map_err(|_| ApiError::invalid("not a valid purl TEI"))?
                 .as_str()
                 .to_owned()
@@ -909,7 +978,7 @@ async fn download(
     params: &HashMap<String, String>,
     signature: bool,
 ) -> ApiResult {
-    let (_, sbom) = artifact_of(state, uuid, version).await?;
+    let (component, sbom) = artifact_of(state, uuid, version).await?;
     if let Some(wanted) = params.get("mediaType")
         && media_type_key(wanted) != media_type_key(&sbom.media_type)
     {
@@ -947,6 +1016,18 @@ async fn download(
         .ok_or_else(ApiError::unknown)?;
     out.insert(header::CONTENT_TYPE, value(&media_type)?);
     out.insert(header::CONTENT_LENGTH, HeaderValue::from(sbom.size));
+    if let Some(a) = state.resolver.analytics() {
+        a.capture(
+            "sbom_downloaded",
+            json!({
+                "artifact_uuid": sbom.uuid,
+                "package": purl::unversioned(&component.purl),
+                "version": component.version,
+                "media_type": media_type,
+                "size_bytes": sbom.size,
+            }),
+        );
+    }
     Ok((out, stream_blob(&store, sha256).await?).into_response())
 }
 
@@ -1031,8 +1112,77 @@ async fn signature_version(
 
 /// Serve `router` on `listener` until Ctrl-C or SIGTERM.
 pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+}
+
+/// The client's address: the first `X-Forwarded-For` entry (behind a proxy), else the peer. Only
+/// ever hashed into an anonymous id.
+fn client_ip(request: &axum::extract::Request) -> String {
+    request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_owned())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0.ip().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Analytics of the TEA API: binds the caller for the events the handler captures, and sends
+/// `tea_api_called` when it is done.
+async fn track_api_call(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(analytics) = state.resolver.analytics().cloned() else {
+        return next.run(request).await;
+    };
+    // The path as the client sent it: `nest` strips the `/v1.0.0` prefix from the request's URI.
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path().to_owned(), |u| u.0.path().to_owned());
+    let prefix = format!("/v{TEA_VERSION}");
+    let unversioned = path.strip_prefix(&prefix).unwrap_or(&path).to_owned();
+    let endpoint = unversioned
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let user_agent = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let ctx = analytics.context(&client_ip(&request), &user_agent, &unversioned);
+    let started = std::time::Instant::now();
+    crate::analytics::REQUEST
+        .scope(ctx, async move {
+            let response = next.run(request).await;
+            analytics.capture(
+                "tea_api_called",
+                json!({
+                    "endpoint": endpoint,
+                    "status_code": response.status().as_u16(),
+                    "versioned_url": unversioned != path,
+                    "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }),
+            );
+            response
+        })
         .await
 }
 

@@ -167,6 +167,7 @@ fn env() -> &'static Environment<'static> {
         template!(env, "base.html");
         template!(env, "_page_tools.html");
         template!(env, "404.html");
+        template!(env, "_analytics.html");
         template!(env, "home.html");
         template!(env, "package.html");
         template!(env, "packages.html");
@@ -185,6 +186,13 @@ fn render(state: &AppState, name: &str, ctx: &Value) -> Result<String, Response>
         map.entry("server_root_url")
             .or_insert(json!(state.settings.server_root_url));
         map.entry("tea_version").or_insert(json!(TEA_VERSION));
+        // Browser analytics: off (no snippet at all) when the key is empty.
+        map.entry("posthog_api_key")
+            .or_insert(json!(state.settings.posthog_api_key));
+        map.entry("posthog_host")
+            .or_insert(json!(state.settings.posthog_host.as_str().trim_end_matches('/')));
+        map.entry("posthog_ui_host")
+            .or_insert(json!(state.settings.posthog_ui_host));
     }
     env()
         .get_template(name)
@@ -230,7 +238,11 @@ fn markdown(body: String, canonical: &str, cache: &str) -> Response {
 
 fn not_found(state: &AppState, page: bool) -> Response {
     let resp = if page {
-        match render(state, "404.html", &json!({})) {
+        match render(
+            state,
+            "404.html",
+            &json!({"analytics_page": {"page_type": "not_found"}}),
+        ) {
             Ok(body) => (
                 StatusCode::NOT_FOUND,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -248,7 +260,11 @@ fn not_found(state: &AppState, page: bool) -> Response {
 /// Queued but not stored yet (a backfill, a refresh): tell crawlers to come back.
 fn pending(state: &AppState, page: bool) -> Response {
     let resp = if page {
-        match render(state, "404.html", &json!({"status": 503, "pending": true})) {
+        match render(
+            state,
+            "404.html",
+            &json!({"status": 503, "pending": true, "analytics_page": {"page_type": "package_pending"}}),
+        ) {
             Ok(body) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -537,6 +553,13 @@ async fn package(
             ctx["markdown_url"] = json!(format!("{path}.md"));
             ctx["json_url"] = json!(format!("{path}.json"));
             ctx["nav"] = json!("packages");
+            ctx["analytics_page"] = json!({
+                "page_type": "package",
+                "package": release.product_purl,
+                "version": release.version,
+                "sbom_formats": ctx["formats"],
+                "signed": ctx["has_verified_signature"],
+            });
             match render(&state, "package.html", &ctx) {
                 Ok(body) => html(body, PAGE_CACHE),
                 Err(resp) => resp,
@@ -616,6 +639,7 @@ async fn listing(state: &AppState, params: &HashMap<String, String>) -> Result<O
         "prev_query": (page > 1).then(|| listing_query(fmt, page - 1)),
         "next_query": (page < total_pages).then(|| listing_query(fmt, page + 1)),
         "nav": "packages",
+        "analytics_page": {"page_type": "package_list", "filter_format": format.as_deref().unwrap_or("all"), "page": page},
     })))
 }
 
@@ -666,6 +690,7 @@ async fn home(State(state): State<AppState>) -> Response {
         Err(resp) => return resp,
     };
     ctx["nav"] = json!("home");
+    ctx["analytics_page"] = json!({"page_type": "dashboard"});
     ctx["markdown_url"] = json!("/index.md");
     match render(&state, "home.html", &ctx) {
         Ok(body) => html(body, HOME_CACHE),
@@ -967,6 +992,7 @@ mod tests {
         for name in [
             "base.html",
             "_page_tools.html",
+            "_analytics.html",
             "404.html",
             "home.html",
             "package.html",

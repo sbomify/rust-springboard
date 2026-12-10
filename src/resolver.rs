@@ -87,6 +87,8 @@ struct Inner {
     signatures: Option<SignatureContext>,
     /// Vulnerability scanning; `None` when it is turned off.
     osv: Option<OsvContext>,
+    /// Product analytics, once started ([`Resolver::start_analytics`]).
+    analytics: std::sync::OnceLock<crate::analytics::Analytics>,
 }
 
 /// What vulnerability scans need.
@@ -155,6 +157,7 @@ impl Resolver {
             resolve_wait: settings.resolve_wait,
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
+            analytics: std::sync::OnceLock::new(),
             osv: settings.osv_scanner_path.clone().map(|path| OsvContext {
                 scanner: osv::ScannerConfig {
                     path,
@@ -181,6 +184,28 @@ impl Resolver {
                 }
             }),
         }))
+    }
+
+    /// Start product analytics (a no-op when `SPRINGBOARD_POSTHOG_API_KEY` is empty).
+    pub async fn start_analytics(&self, settings: &Settings) -> Result<(), StoreError> {
+        let client = reqwest::Client::builder()
+            .user_agent(crate::USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        if let Some(a) =
+            crate::analytics::Analytics::start(&self.0.store, &settings.posthog_api_key, &settings.posthog_host, client)
+                .await?
+        {
+            let _ = self.0.analytics.set(a);
+        }
+        Ok(())
+    }
+
+    /// Product analytics, if on.
+    #[must_use]
+    pub fn analytics(&self) -> Option<&crate::analytics::Analytics> {
+        self.0.analytics.get()
     }
 
     /// The store.
@@ -309,7 +334,10 @@ impl Resolver {
                 "resuming jobs that were running when the server stopped"
             );
         }
-        Ok(tokio::spawn(self.clone().run_queue()))
+        Ok(tokio::spawn(crate::errors::component(
+            "queue",
+            self.clone().run_queue(),
+        )))
     }
 
     async fn run_queue(self) {
@@ -320,10 +348,10 @@ impl Resolver {
             match self.0.store.call(|s| s.claim(now(), jobs::LEASE)).await {
                 Ok(Some(job)) => {
                     let this = self.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::errors::component("queue", async move {
                         this.run_job(job).await;
                         drop(permit);
-                    });
+                    }));
                 }
                 Ok(None) => {
                     drop(permit);
@@ -375,7 +403,17 @@ impl Resolver {
     /// Run one job. `Err` is worth retrying.
     async fn execute(&self, job: &Job) -> Result<Outcome, String> {
         match job.kind {
-            JobKind::Archive => self.resolve_maven(&job.coords).await,
+            JobKind::Archive => {
+                let started = std::time::Instant::now();
+                let outcome = self.resolve_maven(&job.coords).await;
+                // Only releases someone asked for: backfill and refresh are bulk work, not use.
+                if job.priority == jobs::PRIORITY_INTERACTIVE
+                    && let (Some(a), Ok(o)) = (self.analytics(), &outcome)
+                {
+                    self.release_indexed(a, job, o, started.elapsed()).await;
+                }
+                outcome
+            }
             JobKind::Versions => self.queue_new_versions(&job.coords, job.priority).await,
             JobKind::Signature => self.check_signature(&job.coords).await,
         }
@@ -422,6 +460,36 @@ impl Resolver {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    async fn release_indexed(&self, a: &crate::analytics::Analytics, job: &Job, outcome: &Outcome, took: Duration) {
+        let key = job.key.clone();
+        let component = self.0.store.call(move |s| s.component(&key)).await.ok().flatten();
+        let sboms = component.as_ref().map_or(0, |c| c.sboms.len());
+        let mut formats: Vec<String> = component
+            .iter()
+            .flat_map(|c| {
+                c.sboms
+                    .iter()
+                    .map(|s| s.format.split('/').next().unwrap_or_default().to_owned())
+            })
+            .collect();
+        formats.sort();
+        formats.dedup();
+        a.capture(
+            "release_indexed",
+            serde_json::json!({
+                "package": job.coords.product_purl(),
+                "version": job.coords.version,
+                "archive": job.coords.archive_purl(),
+                "in_repository": matches!(outcome, Outcome::Stored),
+                "has_sbom": sboms > 0,
+                "sbom_count": sboms,
+                "sbom_formats": formats,
+                "attempts": job.attempts,
+                "duration_ms": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
     }
 
     // --- signatures ---
