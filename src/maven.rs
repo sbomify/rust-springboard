@@ -429,6 +429,40 @@ impl MavenRepository {
         }
     }
 
+    /// The CycloneDX SBOMs the CycloneDX Maven plugin publishes beside a main archive, with
+    /// classifier `cyclonedx` (`<artifact>-<version>-cyclonedx.json` and `.xml`), staged in `blobs`.
+    /// A missing file is skipped; one over [`crate::jar::MAX_MEMBER_BYTES`] is skipped with a log.
+    pub async fn sidecar_sboms(
+        &self,
+        archive_url: &str,
+        packaging: &str,
+        blobs: &BlobStore,
+    ) -> Result<Vec<(String, crate::blobs::StagedBlob)>, FetchError> {
+        let Some(stem) = archive_url.strip_suffix(&format!(".{packaging}")) else {
+            return Ok(Vec::new());
+        };
+        let max = crate::jar::MAX_MEMBER_BYTES;
+        let mut found = Vec::new();
+        for ext in ["json", "xml"] {
+            let url = format!("{stem}-cyclonedx.{ext}");
+            let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
+            match resp.status() {
+                StatusCode::OK => {}
+                s if s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS => continue,
+                s => return Err(FetchError::status(&url, s)),
+            }
+            let storing = |e| FetchError(format!("{url}: storing the SBOM: {e}"));
+            let mut writer = crate::blobs::AsyncBlobWriter::new(blobs, max).await.map_err(storing)?;
+            if !stream_bounded(resp, &url, max, &mut writer).await? {
+                tracing::info!(%url, "sidecar SBOM over the size limit; skipped");
+                continue;
+            }
+            let name = url.rsplit('/').next().unwrap_or(&url).to_owned();
+            found.push((name, writer.finish().await.map_err(storing)?));
+        }
+        Ok(found)
+    }
+
     /// The checksums the repository publishes beside an archive (`.sha256`, `.sha512`, `.sha1`). A
     /// missing or malformed checksum file is skipped.
     pub async fn checksums(&self, archive_url: &str) -> Result<Vec<Digest>, FetchError> {

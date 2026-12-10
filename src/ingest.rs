@@ -113,6 +113,24 @@ pub async fn maven(
                 // The disk, not the archive, failed: try again later.
                 Err(ZipError::Store(e)) => return Err(FetchError(format!("storing SBOMs: {e}")).into()),
             }
+            // The CycloneDX Maven plugin publishes the SBOM beside the main archive instead.
+            if coords.classifier.is_none() {
+                for (name, staged) in repo.sidecar_sboms(&remote.url, &coords.packaging, blobs).await? {
+                    let inspected = crate::jar::inspect_staged(staged)
+                        .await
+                        .map_err(|e| FetchError(format!("{name}: {e}")))?;
+                    match inspected {
+                        Some((inspection, staged)) => {
+                            let record = sbom_record(&key, &name, &inspection, &staged);
+                            contents.push((record.uuid, staged));
+                            component.sboms.push(record);
+                        }
+                        None => {
+                            tracing::info!(archive = %component.purl, file = %name, "sidecar is not an SBOM; skipped")
+                        }
+                    }
+                }
+            }
             component.digests = repo.checksums(&remote.url).await?;
         }
     }

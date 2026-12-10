@@ -525,3 +525,56 @@ async fn snapshots_resolve_to_their_latest_build() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sidecar_sboms_published_beside_the_jar() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let repo = MockServer::start().await;
+    // A plain jar, with its SBOM published by the CycloneDX Maven plugin instead of embedded.
+    publish(&repo, JAR, spring_boot_jar(None), true, Duration::ZERO).await;
+    Mock::given(method("GET"))
+        .and(path("/maven2/com/example/demo/1.0.0/demo-1.0.0-cyclonedx.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(cyclonedx("com.example", "demo", "1.0.0")))
+        .mount(&repo)
+        .await;
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" version="1">
+  <metadata><component type="application"><group>com.example</group><name>demo</name><version>1.0.0</version></component></metadata>
+</bom>"#;
+    Mock::given(method("GET"))
+        .and(path("/maven2/com/example/demo/1.0.0/demo-1.0.0-cyclonedx.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+        .mount(&repo)
+        .await;
+    let server = start(Some(&repo), |_| {}).await;
+    let coords = rusty_springboard::purl::MavenCoordinates::parse(PURL).unwrap();
+    let release = server.resolver.release(&coords).await.unwrap().unwrap();
+    let mut found: Vec<(&str, &str)> = release.components[0]
+        .sboms
+        .iter()
+        .map(|s| (s.path.as_str(), s.media_type.as_str()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            ("demo-1.0.0-cyclonedx.json", "application/vnd.cyclonedx+json"),
+            ("demo-1.0.0-cyclonedx.xml", "application/vnd.cyclonedx+xml"),
+        ]
+    );
+
+    // A classifier jar is its own component, and the plugin attaches nothing to it.
+    let exec = rusty_springboard::purl::MavenCoordinates::parse(&format!("{PURL}?classifier=exec")).unwrap();
+    publish(
+        &repo,
+        "com/example/demo/1.0.0/demo-1.0.0-exec.jar",
+        spring_boot_jar(None),
+        true,
+        Duration::ZERO,
+    )
+    .await;
+    let release = server.resolver.release(&exec).await.unwrap().unwrap();
+    let exec_component = release.components.iter().find(|c| c.name.contains("exec")).unwrap();
+    assert!(exec_component.sboms.is_empty());
+}
