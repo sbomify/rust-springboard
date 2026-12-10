@@ -74,7 +74,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - `FetchError` (network, 5xx, misbehaving server) is never stored; a corrupt jar is stored with `error` set; a 404 is remembered in `missing`.
 - PURL qualifiers never choose the host: `repository_url` is ignored.
 - Never use `chrono` (unmaintained); timestamps are `jiff`. It is in the dependency tree only through duckdb -> arrow, ignored in `deny.toml` for that reason alone.
-- `libtea-core` (and the dev-dependency `libtea-client`) come from sbomify/libtea-rs pinned by `rev` to a `master` commit that has the model constructors (sbomify/libtea-rs#118) and later fixes; `deny.toml` allows only that git source. Switch to crates.io once a release has the constructors.
+- `libtea-core` (and the dev-dependency `libtea-client`) come from sbomify/libtea-rs pinned by `rev` (both to the same commit) to one that has the model constructors (sbomify/libtea-rs#118), later fixes and the server conformance checks (sbomify/libtea-rs#134); `deny.toml` allows only that git source. Switch to crates.io once a release has the constructors.
 - libtea-core models are `#[non_exhaustive]`: build them with `new(...)` and set optional fields afterwards, never with struct literals.
 
 ## Testing
@@ -84,6 +84,10 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 ## Deployment
 
 `deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
+
+## Conformance
+
+`tests/conformance.rs` runs `libtea_client::conformance` (libtea-rs's port of py-libtea's server checks) against the embedded server: everything must pass except the CLE checks (skipped: no lifecycle data). If a check needs something libtea-rs lacks, fix libtea-rs rather than weakening the test.
 
 ## Design docs
 

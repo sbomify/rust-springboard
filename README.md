@@ -443,7 +443,11 @@ MSRV is Rust 1.89. DuckDB is compiled from source (C++, bundled), so a cold buil
 
 ### libtea dependency
 
-The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs `master` commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. The pinned commit also has the server conformance checks ([sbomify/libtea-rs#134](https://github.com/sbomify/libtea-rs/pull/134)); move the pin to its merge commit once that lands. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+
+### Conformance
+
+`tests/conformance.rs` runs the TEA conformance suite of libtea-rs (`libtea_client::conformance`, the same 28 checks as py-libtea's, which pypi-tea's test suite runs) against the real server. It uses a wiremock Maven repository, the embedded server and the `/v1.0.0` mount, starting from a PURL TEI. Every check passes except the five CLE checks, which are skipped because Maven publishes no lifecycle data, so the server answers CLE with `NOT_IMPLEMENTED`. Any other skip fails the test.
 
 ## License
 
