@@ -134,6 +134,27 @@ CREATE TABLE IF NOT EXISTS osv_scans (
     finding_count BIGINT NOT NULL,
     findings BLOB NOT NULL
 );
+-- The package listing, materialised so any page of it is a range read: pos is dense from 1 within
+-- each family ('' = every release with an SBOM, then one per format family), by name.
+CREATE TABLE IF NOT EXISTS listing (
+    family VARCHAR NOT NULL,
+    pos BIGINT NOT NULL,
+    product_purl VARCHAR NOT NULL,
+    version VARCHAR NOT NULL,
+    name VARCHAR NOT NULL,
+    formats VARCHAR NOT NULL,
+    PRIMARY KEY (family, pos)
+);
+-- Sitemap entries: a page keeps the shard it was first given; lastmod moves only when the digest of
+-- what the page shows changes.
+CREATE TABLE IF NOT EXISTS sitemap (
+    product_purl VARCHAR NOT NULL,
+    version VARCHAR NOT NULL,
+    shard BIGINT NOT NULL,
+    digest VARCHAR NOT NULL,
+    lastmod BIGINT NOT NULL,
+    PRIMARY KEY (product_purl, version)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
@@ -146,6 +167,9 @@ CREATE TABLE IF NOT EXISTS meta (
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     blobs: BlobStore,
+    /// Bumped by every write that changes what a page shows, so the listing and sitemap know to
+    /// catch up (see [`Store::changes`]).
+    changes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Unix seconds now.
@@ -186,6 +210,19 @@ fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<Compon
         }
     }
     Ok(component)
+}
+
+/// One release in the package listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingRow {
+    /// The product's PURL.
+    pub product_purl: String,
+    /// The release version.
+    pub version: String,
+    /// The product's display name.
+    pub name: String,
+    /// Its SBOM format families (`CycloneDX`, `SPDX`).
+    pub formats: Vec<String>,
 }
 
 /// A stored SBOM that fails its schema.
@@ -277,6 +314,8 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
+            // Not zero: whatever is stored when the server starts counts as a change.
+            changes: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
     }
 
@@ -428,6 +467,7 @@ impl Store {
             tx.execute("DELETE FROM missing WHERE key = $1", params![component.key])?;
             tx.commit()?;
             remove_unreferenced(c, blob_store, old_blobs);
+            self.changed();
             Ok(())
         })
     }
@@ -861,6 +901,7 @@ impl Store {
             let json = serde_json::to_string(&component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute("UPDATE components SET record = $1 WHERE key = $2", params![json, key])?;
             tx.execute("DELETE FROM component_signers WHERE component_key = $1", params![key])?;
+            self.changed();
             if let Some((lookup, fingerprint)) = signer {
                 tx.execute(
                     "INSERT INTO component_signers (component_key, lookup, fingerprint) VALUES ($1, $2, $3)",
@@ -974,6 +1015,7 @@ impl Store {
                 }
             }
             tx.commit()?;
+            self.changed();
             Ok(())
         })
     }
@@ -1014,6 +1056,189 @@ impl Store {
             }
             Ok(out)
         })
+    }
+
+    // --- pages: listing and sitemap (see crate::pages) ---
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A counter that moves whenever stored content a page shows changes.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Rebuild the package listing from the catalog: Maven releases with at least one SBOM, by name
+    /// then release order, numbered densely per family. Returns how many releases it lists.
+    pub fn rebuild_listing(&self) -> Result<u64> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM listing", [])?;
+            tx.execute(
+                "INSERT INTO listing (family, pos, product_purl, version, name, formats)
+                 WITH rel AS (
+                     SELECT r.pos AS rpos, r.product_purl, r.version, p.name,
+                            list_sort(list_distinct(list(split_part(s.format, '/', 1)))) AS fams
+                     FROM releases r
+                     JOIN products p ON p.purl = r.product_purl
+                     JOIN components c ON c.release_pos = r.pos
+                     JOIN sboms s ON s.component_key = c.key
+                     WHERE r.product_purl LIKE 'pkg:maven/%'
+                     GROUP BY r.pos, r.product_purl, r.version, p.name
+                 )
+                 SELECT '', row_number() OVER (ORDER BY name, rpos), product_purl, version, name,
+                        array_to_string(fams, ',')
+                 FROM rel
+                 UNION ALL
+                 SELECT f, row_number() OVER (PARTITION BY f ORDER BY name, rpos), product_purl, version, name,
+                        array_to_string(fams, ',')
+                 FROM rel, unnest(fams) AS t(f)",
+                [],
+            )?;
+            let n: i64 = tx.query_row("SELECT count(*) FROM listing WHERE family = ''", [], |r| r.get(0))?;
+            tx.commit()?;
+            Ok(count(n))
+        })
+    }
+
+    /// How many releases the listing of `family` (`""`: all) has.
+    pub fn listing_count(&self, family: &str) -> Result<u64> {
+        self.with(|c| {
+            let n: i64 = c
+                .prepare_cached("SELECT count(*) FROM listing WHERE family = $1")?
+                .query_row(params![family], |r| r.get(0))?;
+            Ok(count(n))
+        })
+    }
+
+    /// The listing's families with at least one release, besides `""`.
+    pub fn listing_families(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT DISTINCT family FROM listing WHERE family <> '' ORDER BY family")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// Positions `first..=last` of the listing of `family`: `(product purl, version, name, formats)`.
+    pub fn listing_range(&self, family: &str, first: u64, last: u64) -> Result<Vec<ListingRow>> {
+        let (first, last) = (
+            i64::try_from(first).unwrap_or(i64::MAX),
+            i64::try_from(last).unwrap_or(i64::MAX),
+        );
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT product_purl, version, name, formats FROM listing
+                 WHERE family = $1 AND pos BETWEEN $2 AND $3 ORDER BY pos",
+            )?
+            .query_map(params![family, first, last], |r| {
+                let formats: String = r.get(3)?;
+                Ok(ListingRow {
+                    product_purl: r.get(0)?,
+                    version: r.get(1)?,
+                    name: r.get(2)?,
+                    formats: formats
+                        .split(',')
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                })
+            })?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// Bring the sitemap up to date at `at`: a new page goes in the last shard (a new shard once that
+    /// holds `shard_size`), a page whose content digest changed gets `lastmod = at`, and a page gone
+    /// is dropped. Every page keeps its shard. Returns `(added, changed, removed)`.
+    pub fn update_sitemap(&self, at: Seconds, shard_size: u64) -> Result<(u64, u64, u64)> {
+        let shard_size = i64::try_from(shard_size.max(1)).unwrap_or(i64::MAX);
+        self.with(|c| {
+            let tx = c.transaction()?;
+            // What each page shows: its components (records, with SBOM validation and signatures),
+            // and the vulnerability scans of their SBOMs.
+            tx.execute_batch(
+                "CREATE OR REPLACE TEMP TABLE sitemap_now AS
+                 WITH rec AS (
+                     SELECT r.pos AS rpos, r.product_purl, r.version,
+                            string_agg(c.record, '|' ORDER BY c.pos) AS records
+                     FROM releases r JOIN components c ON c.release_pos = r.pos
+                     WHERE r.product_purl LIKE 'pkg:maven/%'
+                     GROUP BY r.pos, r.product_purl, r.version
+                 ), scans AS (
+                     SELECT c.release_pos AS rpos,
+                            count(*) AS sboms,
+                            string_agg(coalesce(o.error, '') || ':' || coalesce(md5(o.findings), '-'), '|'
+                                       ORDER BY s.uuid) AS found
+                     FROM components c JOIN sboms s ON s.component_key = c.key
+                     LEFT JOIN osv_scans o ON o.sha256 = s.blob
+                     GROUP BY c.release_pos
+                 )
+                 SELECT rec.rpos, rec.product_purl, rec.version, md5(rec.records || '#' || scans.found) AS digest
+                 FROM rec JOIN scans ON scans.rpos = rec.rpos",
+            )?;
+            let changed = tx.execute(
+                "UPDATE sitemap SET digest = n.digest, lastmod = $1 FROM sitemap_now n
+                 WHERE sitemap.product_purl = n.product_purl AND sitemap.version = n.version
+                   AND sitemap.digest <> n.digest",
+                params![at],
+            )?;
+            let removed = tx.execute(
+                "DELETE FROM sitemap WHERE NOT EXISTS (
+                     SELECT 1 FROM sitemap_now n WHERE n.product_purl = sitemap.product_purl AND n.version = sitemap.version)",
+                [],
+            )?;
+            let (last_shard, last_count): (i64, i64) = tx.query_row(
+                "SELECT coalesce(max(shard), 1),
+                        coalesce((SELECT count(*) FROM sitemap WHERE shard = (SELECT max(shard) FROM sitemap)), 0)
+                 FROM sitemap",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let added = tx.execute(
+                "INSERT INTO sitemap (product_purl, version, shard, digest, lastmod)
+                 SELECT product_purl, version,
+                        $1 + ($2 + row_number() OVER (ORDER BY rpos) - 1) // $3,
+                        digest, $4
+                 FROM sitemap_now n
+                 WHERE NOT EXISTS (SELECT 1 FROM sitemap s WHERE s.product_purl = n.product_purl AND s.version = n.version)",
+                params![last_shard, last_count, shard_size, at],
+            )?;
+            tx.execute("DROP TABLE sitemap_now", [])?;
+            tx.commit()?;
+            Ok((added as u64, changed as u64, removed as u64))
+        })
+    }
+
+    /// The sitemap's shards and the newest `lastmod` in each.
+    pub fn sitemap_shards(&self) -> Result<Vec<(i64, Seconds)>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT shard, max(lastmod) FROM sitemap GROUP BY shard ORDER BY shard")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// The pages of one sitemap shard: `(product purl, version, lastmod)`, in a stable order.
+    pub fn sitemap_shard(&self, shard: i64) -> Result<Vec<(String, String, Seconds)>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT product_purl, version, lastmod FROM sitemap WHERE shard = $1 ORDER BY product_purl, version",
+            )?
+            .query_map(params![shard], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// Whether a job with this key is queued.
+    pub fn is_queued(&self, key: &str) -> Result<bool> {
+        self.with(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
     }
 
     /// A value from `meta`.

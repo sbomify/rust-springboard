@@ -220,6 +220,27 @@ The same operations are plain HTTP, for scripts: `GET /queue`, `POST /queue/refr
 
 `rusty-springboard lookup` and `poll` open the database themselves, so run them only while the server is stopped.
 
+## Pages
+
+Every release with an SBOM has a public page, server-rendered from the database only (never upstream), with the sbomify look pypi-tea uses:
+
+| Path | Page |
+|---|---|
+| `/` | Home: coverage and how to query (`/index.md`) |
+| `/packages` | Releases with SBOMs, 50 per page, `?format=CycloneDX` or `?format=SPDX`, `?page=N` (`/packages.md`) |
+| `/package/<groupId>/<artifactId>/<version>` | One release: each jar's SBOMs with format, schema validation and download link, its signature check, and the known vulnerabilities across its SBOMs (`.md` and `.json` twins) |
+| `/llms.txt` | How agents should read the site |
+| `/robots.txt`, `/sitemap.xml` | Crawlers: pages in, API out |
+
+The groupId keeps its dots: `/package/org.example/orders/2.1.0`. Adding `.md` or `.json` gives the page as Markdown or JSON. The twins carry `X-Robots-Tag: noindex` and a canonical `Link` to the HTML page. Should a stored version itself end in `.md` or `.json`, its page wins over the twin. A release that is queued but not stored yet answers `503` with `Retry-After`, so crawlers come back.
+
+- **Fast.** The listing is materialised in DuckDB (`listing`): dense positions per format family, so any listing page is a range read. A background task rebuilds it whenever stored content changes.
+- **Cacheable.** Pages send `Cache-Control` with `stale-while-revalidate` and `stale-if-error`, so a CDN can serve them through an outage.
+- **Sitemap.** `/sitemap.xml` is an index of shards of 10,000 pages, plus `/sitemap-pages.xml` for the home and listing pages.
+  - A page keeps the shard it was first put in, and new pages fill the last shard, so a catalog change rewrites one shard.
+  - A page's `lastmod` moves only when what it shows changes, tracked by a digest of its components (SBOMs, validation, signatures) and its vulnerability scans.
+  - Responses are gzipped when the client accepts it.
+
 ## TEA endpoints
 
 rusty-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.

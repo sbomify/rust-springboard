@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}rusty-springboard{% endblock %}</title>
+  {% block meta %}{% endblock %}
+  {% if markdown_url %}<link rel="alternate" type="text/markdown" href="{{ markdown_url }}" title="Markdown">{% endif %}
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#25293f">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon-32x32.png">
+  <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
+  <link rel="preload" href="/static/fonts/figtree-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/site.css?v={{ app_version }}">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/">
+        <img src="/static/img/logo.svg" alt="sbomify" width="117" height="22">
+        <span>Spring Boot TEA</span>
+      </a>
+      <nav class="nav" aria-label="Main">
+        <a href="/"{% if nav == "home" %} aria-current="page"{% endif %}>Home</a>
+        <a href="/packages"{% if nav == "packages" %} aria-current="page"{% endif %}>Packages</a>
+        <a href="https://github.com/sbomify/rusty-springboard" rel="noopener">GitHub</a>
+      </nav>
+      <a class="btn btn-primary" href="https://app.sbomify.com">Start free</a>
+    </div>
+  </header>
+
+  <main id="main">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-top">
+      <div class="footer-brand">
+        <a href="/"><img src="/static/img/logo.svg" alt="sbomify" width="117" height="22"></a>
+        <p>SBOMs embedded in Spring Boot jars, served over the Transparency Exchange API.</p>
+      </div>
+      <nav aria-label="Browse">
+        <h2>Browse</h2>
+        <ul>
+          <li><a href="/">Home</a></li>
+          <li><a href="/packages">All packages</a></li>
+          <li><a href="/packages?format=CycloneDX">CycloneDX SBOMs</a></li>
+          <li><a href="/packages?format=SPDX">SPDX SBOMs</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Project">
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/sbomify/rusty-springboard" rel="noopener">rusty-springboard on GitHub</a></li>
+          <li><a href="https://github.com/sbomify/libtea-rs" rel="noopener">libtea-rs</a></li>
+          <li><a href="https://github.com/CycloneDX/transparency-exchange-api" rel="noopener">TEA specification</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="sbomify">
+        <h2>sbomify</h2>
+        <ul>
+          <li><a href="https://sbomify.com/">Product</a></li>
+          <li><a href="https://sbomify.com/blog/">Blog</a></li>
+          <li><a href="https://app.sbomify.com">Sign in</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="wrap footer-bottom">
+      <p>A free resource from <a href="https://sbomify.com/">sbomify</a>. Package data from Maven repositories.</p>
+      <p>rusty-springboard {{ app_version }}</p>
+    </div>
+  </footer>
+  {% if markdown_url %}<script src="/static/js/page-tools.js?v={{ app_version }}" defer></script>{% endif %}
+  {% block scripts %}{% endblock %}
+</body>
+</html>
