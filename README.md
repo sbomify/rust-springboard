@@ -353,17 +353,21 @@ rusty-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-e
 | `GET /componentReleases` | List or search component releases |
 | `GET /componentRelease/{uuid}` | Get a component release with its latest collection |
 | `GET /componentRelease/{uuid}/collection/latest`, `/collections`, `/collection/{version}` | Collections |
-| `GET /artifact/{uuid}/latest`, `/artifact/{uuid}/1` | Get an artifact (SBOM) |
-| `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/1/download` | Download the SBOM |
+| `GET /artifact/{uuid}/latest`, `/artifact/{uuid}/{version}` | Get an artifact (SBOM) |
+| `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/{version}/download` | Download the SBOM |
 | `GET /healthz` | `200` when the database answers |
 
 How rusty-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
 
-- **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. `-SNAPSHOT` versions are not supported: repositories publish them under timestamped file names.
+- **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. A `-SNAPSHOT` version resolves to its latest build ([Snapshots](#snapshots)).
 - **Paging.** Lists take `pageSize` (1 to 100, default 25) and return `hasNext` and `nextPageToken`. A token only works with the path, filters and sort that produced it. Otherwise the answer is `400 INVALID_PAGE_TOKEN`.
 - **Sorting.** `sortField` and `sortOrder` follow the spec, and ties are broken by `uuid`. Versions sort as strings. Across the whole catalog, `/productReleases` and `/componentReleases` sort only by `createdDate`; any other `sortField` there is `400 INVALID_REQUEST`.
 - **Dates.** `createdDate` is when rusty-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
-- **Artifacts.** Each SBOM has one revision, version `1`. The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/1/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`. A new actuator poll at the same version replaces the content under the same UUID.
+- **Artifacts.** The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/{version}/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`.
+- **Collection history.** A collection starts at version `1` (`INITIAL_RELEASE`). It gets a new version whenever the release's SBOMs change under the same release version: an actuator redeploy, a new snapshot build, a refresh that finds a changed archive, or a jar added to the release later. The update reason is `ARTIFACT_UPDATED`, `ARTIFACT_ADDED` or `ARTIFACT_REMOVED`.
+  - An SBOM whose content changed keeps its UUID and gets the next artifact version.
+  - Earlier collections stay listed under `/collections` and at `/collection/{version}`, with their artifacts at their own versions, and the earlier content stays downloadable.
+  - A re-read that finds the same content changes nothing.
 - **Lifecycle (CLE).** Neither source publishes lifecycle data, so the `/cle` endpoints answer `404 NOT_IMPLEMENTED`.
 
 ## Example

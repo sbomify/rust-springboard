@@ -8,7 +8,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 ## Other
 
 - **Reader connection pool.** One DuckDB connection behind a mutex is enough for index lookups; a pool of read-only connections would let reads proceed during a write.
-- **Collection history for actuator targets.** A re-poll at the same version replaces the SBOMs in place, keeping version 1. Bumping the collection version (`ARTIFACT_UPDATED`) when content changes would be more faithful to TEA.
 - **Separate API and worker processes**, as pypi-tea has. DuckDB allows one writing process, so the queue runs inside the server; scaling out would need a different database.
 - **Schema validation of XML and tag-value SBOMs** (CycloneDX XML, SPDX tag-value and RDF), and of SPDX 3. Only CycloneDX JSON 1.4–1.6 and SPDX JSON 2.2–2.3 are checked. `uniqueItems`, `iri-reference` / `idn-email` formats, and rules no schema keyword expresses (unique `bom-ref`s) aren't checked either.
 - **Vulnerability findings in TEA responses.** They are served on the non-TEA `/vulnerabilities` endpoint (and will be on the pages); TEA 1.0.0 has no field for them. A Windows stand-in for osv-scanner in the tests (they run on Unix only).

@@ -28,7 +28,9 @@ use uuid::Uuid;
 
 use crate::blobs::{BlobError, BlobStore, StagedBlob};
 use crate::jobs::{self, Job, NewJob, PriorityDepth, QueueStatus};
-use crate::models::{ComponentRecord, Entity, EntityKind, ReleaseRecord, Seconds};
+use crate::models::{
+    CollectionRevision, ComponentRecord, Entity, EntityKind, ReleaseRecord, ReleaseSnapshot, SbomRecord, Seconds,
+};
 use crate::uuids;
 
 /// A storage failure.
@@ -188,6 +190,29 @@ CREATE TABLE IF NOT EXISTS usage_recent (
     id BIGINT PRIMARY KEY DEFAULT nextval('usage_recent_id'),
     entry VARCHAR NOT NULL
 );
+-- Collection history: a collection as it was before each change, by owner (the product or
+-- component release UUID) and version; and the release-level revision of product collections.
+CREATE TABLE IF NOT EXISTS collection_history (
+    owner VARCHAR NOT NULL,
+    version BIGINT NOT NULL,
+    record VARCHAR NOT NULL,
+    PRIMARY KEY (owner, version)
+);
+CREATE TABLE IF NOT EXISTS release_collections (
+    release_uuid VARCHAR PRIMARY KEY,
+    record VARCHAR NOT NULL
+);
+-- Earlier versions of artifacts whose content changed (or that were removed): their SBOM files stay
+-- on disk while a row here names them.
+CREATE TABLE IF NOT EXISTS artifact_history (
+    uuid VARCHAR NOT NULL,
+    version BIGINT NOT NULL,
+    component_key VARCHAR NOT NULL,
+    blob VARCHAR NOT NULL,
+    record VARCHAR NOT NULL,
+    PRIMARY KEY (uuid, version)
+);
+CREATE INDEX IF NOT EXISTS artifact_history_by_blob ON artifact_history (blob);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
@@ -225,24 +250,126 @@ pub type NameCursor = (String, String);
 /// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
 /// it was first seen then, like its release, so its `createdDate` doesn't move, and its last
 /// signature check unless it brings one.
-fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<ComponentRecord> {
+fn previous_component(c: &Connection, key: &str) -> Result<Option<ComponentRecord>> {
     let previous: Option<String> = c
-        .query_row(
-            "SELECT record FROM components WHERE key = $1",
-            params![component.key],
-            |r| r.get(0),
-        )
+        .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
+            r.get(0)
+        })
         .optional()?;
+    previous.map(|p| decode_record(&p)).transpose()
+}
+
+/// Artifact UUID to content digest.
+fn artifact_map(sboms: &[SbomRecord]) -> HashMap<Uuid, &str> {
+    sboms.iter().map(|s| (s.uuid, s.sha256.as_str())).collect()
+}
+
+/// Why a set of artifacts became another, as a TEA update reason; `None` if it didn't change.
+fn change_reason(before: &HashMap<Uuid, &str>, after: &HashMap<Uuid, &str>) -> Option<&'static str> {
+    if before == after {
+        return None;
+    }
+    let (old, new): (HashSet<_>, HashSet<_>) = (before.keys().collect(), after.keys().collect());
+    Some(if old == new {
+        "ARTIFACT_UPDATED"
+    } else if old.is_subset(&new) && old.iter().all(|u| before[*u] == after[*u]) {
+        "ARTIFACT_ADDED"
+    } else if new.is_subset(&old) && new.iter().all(|u| before[*u] == after[*u]) {
+        "ARTIFACT_REMOVED"
+    } else {
+        "ARTIFACT_UPDATED"
+    })
+}
+
+/// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
+/// it was first seen then, like its release, so its `createdDate` doesn't move, and its last
+/// signature check unless it brings one. When its SBOMs changed, its collection gets a new version
+/// (the old one kept in `collection_history`), and each SBOM whose content changed, or that is gone,
+/// keeps its earlier version in `artifact_history`, so older collections stay complete.
+fn carry_over(c: &Connection, component: &ComponentRecord, at: Seconds) -> Result<ComponentRecord> {
     let mut component = component.clone();
-    if let Some(previous) = previous {
-        let previous = decode_record(&previous)?;
-        component.first_seen = previous.first_seen;
-        // The signature of the same file still holds until it is checked again.
-        if component.signature.is_none() {
-            component.signature = previous.signature;
+    let Some(previous) = previous_component(c, &component.key)? else {
+        return Ok(component);
+    };
+    component.first_seen = previous.first_seen;
+    // The signature of the same file still holds until it is checked again.
+    if component.signature.is_none() {
+        component.signature = previous.signature.clone();
+    }
+    let before = artifact_map(&previous.sboms);
+    let after = artifact_map(&component.sboms);
+    let Some(reason) = change_reason(&before, &after) else {
+        // Unchanged: same versions.
+        component.collection = previous.collection.clone();
+        for s in &mut component.sboms {
+            if let Some(p) = previous.sboms.iter().find(|p| p.uuid == s.uuid) {
+                s.version = p.version;
+                s.created = p.created;
+            }
+        }
+        return Ok(component);
+    };
+    let owner = uuids::component_release(&component.key).to_string();
+    let json = serde_json::to_string(&previous).map_err(|e| StoreError::Decode(e.to_string()))?;
+    c.execute(
+        "INSERT INTO collection_history (owner, version, record) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        params![
+            owner,
+            i64::try_from(previous.collection.version).unwrap_or(i64::MAX),
+            json
+        ],
+    )?;
+    component.collection = previous.collection.next(at, reason);
+    for p in &previous.sboms {
+        let kept = after.get(&p.uuid).is_some_and(|sha| *sha == p.sha256);
+        if !kept {
+            let json = serde_json::to_string(p).map_err(|e| StoreError::Decode(e.to_string()))?;
+            c.execute(
+                "INSERT INTO artifact_history (uuid, version, component_key, blob, record) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT DO NOTHING",
+                params![
+                    p.uuid.to_string(),
+                    i64::try_from(p.version).unwrap_or(i64::MAX),
+                    component.key,
+                    p.sha256,
+                    json
+                ],
+            )?;
+        }
+    }
+    for s in &mut component.sboms {
+        let last: Option<i64> = c.query_row(
+            "SELECT max(version) FROM artifact_history WHERE uuid = $1",
+            params![s.uuid.to_string()],
+            |r| r.get(0),
+        )?;
+        match previous.sboms.iter().find(|p| p.uuid == s.uuid) {
+            Some(p) if p.sha256 == s.sha256 => {
+                s.version = p.version;
+                s.created = p.created;
+            }
+            _ => {
+                s.version = last.map_or(1, |v| u64::try_from(v).unwrap_or(0) + 1);
+                s.created = (s.version > 1).then_some(at);
+            }
         }
     }
     Ok(component)
+}
+
+/// The release-level collection revision of the release at `uuid`.
+fn release_collection(c: &Connection, release_uuid: &str) -> Result<CollectionRevision> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT record FROM release_collections WHERE release_uuid = $1",
+            params![release_uuid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match json {
+        Some(j) => serde_json::from_str(&j).map_err(|e| StoreError::Decode(e.to_string())),
+        None => Ok(CollectionRevision::initial()),
+    }
 }
 
 /// One release in the package listing.
@@ -509,7 +636,47 @@ impl Store {
                 params![product_purl, version],
                 |r| r.get(0),
             )?;
-            let component = &keep_first_seen(&tx, component)?;
+            let at = now();
+            // The release's artifacts before this save, to tell whether its collection changes.
+            let release_components: Vec<ComponentRecord> = tx
+                .prepare("SELECT record FROM components WHERE release_pos = $1 ORDER BY pos")?
+                .query_map(params![release_pos], |r| r.get::<_, String>(0))?
+                .map(|json| decode_record(&json?))
+                .collect::<Result<_>>()?;
+            let component = &carry_over(&tx, component, at)?;
+            let release_before: HashMap<Uuid, &str> = release_components
+                .iter()
+                .flat_map(|c| c.sboms.iter().map(|s| (s.uuid, s.sha256.as_str())))
+                .collect();
+            let release_after: HashMap<Uuid, &str> = release_components
+                .iter()
+                .filter(|c| c.key != component.key)
+                .flat_map(|c| c.sboms.iter())
+                .chain(component.sboms.iter())
+                .map(|s| (s.uuid, s.sha256.as_str()))
+                .collect();
+            if !release_components.is_empty()
+                && let Some(reason) = change_reason(&release_before, &release_after)
+            {
+                let owner = release_uuid.to_string();
+                let current = release_collection(&tx, &owner)?;
+                let snapshot = ReleaseSnapshot {
+                    collection: current.clone(),
+                    components: release_components.clone(),
+                };
+                let json = serde_json::to_string(&snapshot).map_err(|e| StoreError::Decode(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO collection_history (owner, version, record) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    params![owner, i64::try_from(current.version).unwrap_or(i64::MAX), json],
+                )?;
+                let next = serde_json::to_string(&current.next(at, reason))
+                    .map_err(|e| StoreError::Decode(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO release_collections (release_uuid, record) VALUES ($1, $2)
+                     ON CONFLICT (release_uuid) DO UPDATE SET record = excluded.record",
+                    params![owner, next],
+                )?;
+            }
             let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute(
                 "INSERT INTO components (key, release_pos, name, uuid, record) VALUES ($1, $2, $3, $4, $5)
@@ -672,7 +839,8 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((product_purl, product_name, version, first_seen)) = head else {
+        let Some((product_purl, product_name, version, first_seen)): Option<(String, String, String, Seconds)> = head
+        else {
             return Ok(None);
         };
         let mut stmt = c.prepare_cached("SELECT record FROM components WHERE release_pos = $1 ORDER BY pos")?;
@@ -680,12 +848,14 @@ impl Store {
             .query_map(params![pos], |r| r.get::<_, String>(0))?
             .map(|json| decode_record(&json?))
             .collect::<Result<Vec<_>>>()?;
+        let collection = release_collection(c, &uuids::product_release(&product_purl, &version).to_string())?;
         Ok(Some(ReleaseRecord {
             product_purl,
             product_name,
             version,
             first_seen,
             components,
+            collection,
         }))
     }
 
@@ -1514,6 +1684,41 @@ impl Store {
         })
     }
 
+    // --- collection and artifact history ---
+
+    /// Earlier collections of the product or component release `owner` (its UUID), oldest first:
+    /// `(version, record JSON)`.
+    pub fn collection_history(&self, owner: &Uuid) -> Result<Vec<(u64, String)>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT version, record FROM collection_history WHERE owner = $1 ORDER BY version")?
+                    .query_map(params![owner.to_string()], |r| {
+                        Ok((u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0), r.get(1)?))
+                    })?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// An earlier version of an artifact: its component key and SBOM record.
+    pub fn artifact_revision(&self, uuid: &Uuid, version: u64) -> Result<Option<(String, SbomRecord)>> {
+        self.with(|c| {
+            let row: Option<(String, String)> = c
+                .query_row(
+                    "SELECT component_key, record FROM artifact_history WHERE uuid = $1 AND version = $2",
+                    params![uuid.to_string(), i64::try_from(version).unwrap_or(i64::MAX)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(key, json)| {
+                serde_json::from_str(&json)
+                    .map(|s| (key, s))
+                    .map_err(|e| StoreError::Decode(e.to_string()))
+            })
+            .transpose()
+        })
+    }
+
     /// A value from `meta`.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         self.with(|c| {
@@ -1581,9 +1786,11 @@ fn remove_unreferenced(c: &Connection, blobs: &BlobStore, candidates: Vec<String
     let unique: HashSet<String> = candidates.into_iter().collect();
     for sha256 in unique {
         let referenced = c
-            .query_row("SELECT 1 FROM sboms WHERE blob = $1 LIMIT 1", params![sha256], |_| {
-                Ok(())
-            })
+            .query_row(
+                "SELECT 1 FROM sboms WHERE blob = $1 UNION ALL SELECT 1 FROM artifact_history WHERE blob = $1 LIMIT 1",
+                params![sha256],
+                |_| Ok(()),
+            )
             .optional();
         match referenced {
             Ok(Some(())) => {}
@@ -1603,7 +1810,7 @@ mod tests {
 
     use super::*;
     use crate::blobs::digest;
-    use crate::models::{SbomRecord, Source};
+    use crate::models::Source;
 
     fn stage(store: &Store, contents: &[(Uuid, Vec<u8>)]) -> Vec<(Uuid, StagedBlob)> {
         contents
@@ -1646,6 +1853,8 @@ mod tests {
                     size: 1,
                     valid: Some(i % 2 == 0),
                     validation_error: (i % 2 == 1).then(|| "/: required property \"x\" is missing".to_owned()),
+                    version: 1,
+                    created: None,
                 }
             })
             .collect();
@@ -1664,6 +1873,7 @@ mod tests {
             error: None,
             sboms,
             signature: None,
+            collection: crate::models::CollectionRevision::initial(),
         };
         (record, contents)
     }

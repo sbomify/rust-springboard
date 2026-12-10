@@ -49,6 +49,8 @@ fn sbom_record(key: &str, path: &str, inspection: &Inspection, staged: &StagedBl
         size: staged.size,
         valid: inspection.validation.as_flag(),
         validation_error: inspection.validation.error().map(str::to_owned),
+        version: 1,
+        created: None,
     }
 }
 
@@ -83,6 +85,7 @@ pub async fn maven(
         error: None,
         sboms: Vec::new(),
         signature: None,
+        collection: crate::models::CollectionRevision::initial(),
     };
     let mut contents = Vec::new();
     match repo.open(coords, blobs).await? {
@@ -207,6 +210,7 @@ pub async fn actuator(
         error: None,
         sboms: records,
         signature: None,
+        collection: crate::models::CollectionRevision::initial(),
     };
     Ok(Resolved {
         product_purl,

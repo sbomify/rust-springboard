@@ -160,3 +160,81 @@ async fn unreachable_or_unauthorised_target_fails() {
     t.headers.clear();
     assert!(server.resolver.poll_target(&t).await.is_err());
 }
+
+#[tokio::test]
+async fn changed_sboms_make_a_new_collection_version() {
+    use libtea_core::enums::CollectionUpdateReasonType;
+    let app = MockServer::start().await;
+    let first = cyclonedx("com.example", "orders", "2.1.0");
+    actuator(&app, first.clone()).await;
+    let server = start(None, |_| {}).await;
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+    let service = server.service();
+    let found = service
+        .discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0"))
+        .await
+        .unwrap();
+    let v1 = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(v1.latest_collection.version, 1);
+
+    // Same version, new content: a redeploy with an updated dependency.
+    let mut second: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    second["components"] = json!([{"type": "library", "name": "snakeyaml", "version": "2.2"}]);
+    let second = serde_json::to_vec(&second).unwrap();
+    app.reset().await;
+    actuator(&app, second.clone()).await;
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+
+    let v2 = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(v2.latest_collection.version, 2);
+    assert_eq!(
+        v2.latest_collection.update_reason.reason_type,
+        CollectionUpdateReasonType::ArtifactUpdated
+    );
+    let application = |c: &libtea_core::Collection| {
+        c.artifacts
+            .iter()
+            .find(|a| a.formats[0].media_type == "application/vnd.cyclonedx+json")
+            .unwrap()
+            .clone()
+    };
+    let (old, new) = (application(&v1.latest_collection), application(&v2.latest_collection));
+    assert_eq!(old.uuid, new.uuid, "the same artifact, a new version");
+    assert_eq!((old.version, new.version), (1, 2));
+    // The unchanged SPDX SBOM keeps version 1.
+    assert!(v2.latest_collection.artifacts.iter().any(|a| a.version == 1));
+
+    // Both collection versions, and both artifact versions with their own content.
+    let all = service
+        .list_product_release_collections(found[0].product_release, &ListParams::default())
+        .await
+        .unwrap();
+    let mut versions: Vec<u64> = all.results.iter().map(|c| c.version).collect();
+    versions.sort_unstable();
+    assert_eq!(versions, [1, 2]);
+    let old_collection = service
+        .get_product_release_collection(found[0].product_release, 1)
+        .await
+        .unwrap();
+    assert_eq!(application(&old_collection), old);
+    let body = |v: u64| {
+        let url = format!("{}/artifact/{}/{v}/download", server.base(), new.uuid);
+        async move { reqwest::get(url).await.unwrap().bytes().await.unwrap().to_vec() }
+    };
+    assert_eq!(body(1).await, first);
+    assert_eq!(body(2).await, second);
+    assert_eq!(
+        reqwest::get(format!("{}/artifact/{}/3", server.base(), new.uuid))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let artifact_v1 = service.get_artifact(new.uuid, 1).await.unwrap();
+    assert_eq!(artifact_v1.formats[0].checksums, old.formats[0].checksums);
+
+    // Polling again with nothing new changes nothing.
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+    let v2_again = service.get_product_release(found[0].product_release).await.unwrap();
+    assert_eq!(v2_again.latest_collection, v2.latest_collection);
+}

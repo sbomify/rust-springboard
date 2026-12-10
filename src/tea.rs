@@ -44,9 +44,9 @@ pub fn artifact(component: &ComponentRecord, sbom: &SbomRecord) -> Artifact {
     format.description = validation_note(sbom);
     let mut artifact = Artifact::new(
         ArtifactId::from_uuid(sbom.uuid),
-        1,
+        sbom.version,
         ArtifactType::Bom,
-        timestamp(component.first_seen),
+        timestamp(sbom.created.unwrap_or(component.first_seen)),
         vec![format],
     );
     artifact.name = Some(sbom.name().to_owned());
@@ -117,14 +117,25 @@ pub fn component_release(component: &ComponentRecord) -> ComponentRelease {
     release
 }
 
-fn collection(uuid: uuid::Uuid, created: Seconds, belongs_to: CollectionOwner, artifacts: Vec<Artifact>) -> Collection {
-    // No collection history is kept, so every collection is version 1.
+fn collection(
+    uuid: uuid::Uuid,
+    first_seen: Seconds,
+    revision: &crate::models::CollectionRevision,
+    belongs_to: CollectionOwner,
+    artifacts: Vec<Artifact>,
+) -> Collection {
+    let reason = match revision.reason.as_deref() {
+        None => CollectionUpdateReasonType::InitialRelease,
+        Some("ARTIFACT_ADDED") => CollectionUpdateReasonType::ArtifactAdded,
+        Some("ARTIFACT_REMOVED") => CollectionUpdateReasonType::ArtifactRemoved,
+        Some(_) => CollectionUpdateReasonType::ArtifactUpdated,
+    };
     Collection::new(
         CollectionId::from_uuid(uuid),
-        1,
-        timestamp(created),
+        revision.version,
+        timestamp(revision.date.unwrap_or(first_seen)),
         belongs_to,
-        CollectionUpdateReason::new(CollectionUpdateReasonType::InitialRelease),
+        CollectionUpdateReason::new(reason),
         artifacts,
     )
 }
@@ -135,6 +146,7 @@ pub fn component_collection(c: &ComponentRecord) -> Collection {
     collection(
         uuids::component_release(&c.key),
         c.first_seen,
+        &c.collection,
         CollectionOwner::ComponentRelease,
         c.sboms.iter().map(|s| artifact(c, s)).collect(),
     )
@@ -152,6 +164,7 @@ pub fn product_collection(release: &ReleaseRecord) -> Collection {
     collection(
         uuids::product_release(&release.product_purl, &release.version),
         release.first_seen,
+        &release.collection,
         CollectionOwner::ProductRelease,
         release
             .components

@@ -30,6 +30,59 @@ pub struct ReleaseRecord {
     pub first_seen: Seconds,
     /// Its components, in the order they were stored.
     pub components: Vec<ComponentRecord>,
+    /// Its collection's revision: 1, then one more each time the set of SBOMs, or one's content,
+    /// changes.
+    pub collection: CollectionRevision,
+}
+
+/// A collection's revision: which, when it was made, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CollectionRevision {
+    /// Version, from 1.
+    #[serde(default = "one")]
+    pub version: u64,
+    /// When it was made; `None` for version 1 (the release's `first_seen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<Seconds>,
+    /// TEA update reason (`ARTIFACT_UPDATED`, `ARTIFACT_ADDED`, `ARTIFACT_REMOVED`); `None` for
+    /// version 1 (`INITIAL_RELEASE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CollectionRevision {
+    /// The first revision.
+    #[must_use]
+    pub fn initial() -> Self {
+        Self {
+            version: 1,
+            date: None,
+            reason: None,
+        }
+    }
+
+    /// The revision after this one.
+    #[must_use]
+    pub fn next(&self, at: Seconds, reason: &str) -> Self {
+        Self {
+            version: self.version + 1,
+            date: Some(at),
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+pub(crate) fn one() -> u64 {
+    1
+}
+
+/// A product release's collection as it was before a change: kept to serve older versions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSnapshot {
+    /// Its revision.
+    pub collection: CollectionRevision,
+    /// The components it had.
+    pub components: Vec<ComponentRecord>,
 }
 
 impl ReleaseRecord {
@@ -100,6 +153,9 @@ pub struct ComponentRecord {
     /// The archive's OpenPGP signature check (Maven only); `None` until it has run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<crate::signatures::SignatureRecord>,
+    /// Its collection's revision (see [`CollectionRevision`]); set by the store.
+    #[serde(default = "CollectionRevision::initial")]
+    pub collection: CollectionRevision,
 }
 
 /// One SBOM of a component. Its content is stored separately.
@@ -124,6 +180,12 @@ pub struct SbomRecord {
     /// The first schema error, when it doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_error: Option<String>,
+    /// Artifact version: 1, then one more each time its content changes. Set by the store.
+    #[serde(default = "one")]
+    pub version: u64,
+    /// When this version was stored; `None` for one stored with its component (`first_seen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Seconds>,
 }
 
 impl SbomRecord {
