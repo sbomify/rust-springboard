@@ -276,6 +276,7 @@ Every release with an SBOM has a public page, server-rendered from the database 
 | `/` | The stats dashboard ([Statistics](#statistics)); `/index.md` is its Markdown summary |
 | `/packages` | Releases with SBOMs, 50 per page, `?format=CycloneDX` or `?format=SPDX`, `?page=N` (`/packages.md`) |
 | `/package/<groupId>/<artifactId>/<version>` | One release: each jar's SBOMs with format, schema validation and download link, its signature check, and the known vulnerabilities across its SBOMs (`.md` and `.json` twins) |
+| `/release/<product release UUID>` | The same page for a release whose product isn't a Maven artifact, such as an actuator target with `purl = "pkg:generic/…"`. A Maven release's UUID redirects to its `/package/…` page |
 | `/llms.txt` | How agents should read the site |
 | `/robots.txt`, `/sitemap.xml` | Crawlers: pages in, API out |
 

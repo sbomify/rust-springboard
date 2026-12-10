@@ -1427,7 +1427,6 @@ impl Store {
                      JOIN products p ON p.purl = r.product_purl
                      JOIN components c ON c.release_pos = r.pos
                      JOIN sboms s ON s.component_key = c.key
-                     WHERE r.product_purl LIKE 'pkg:maven/%'
                      GROUP BY r.pos, r.product_purl, r.version, p.name
                  )
                  SELECT '', row_number() OVER (ORDER BY name, rpos), product_purl, version, name,
@@ -1509,7 +1508,6 @@ impl Store {
                      SELECT r.pos AS rpos, r.product_purl, r.version,
                             string_agg(c.record, '|' ORDER BY c.pos) AS records
                      FROM releases r JOIN components c ON c.release_pos = r.pos
-                     WHERE r.product_purl LIKE 'pkg:maven/%'
                      GROUP BY r.pos, r.product_purl, r.version
                  ), scans AS (
                      SELECT c.release_pos AS rpos,

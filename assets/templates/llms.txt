@@ -2,7 +2,7 @@
 
 > SBOMs embedded in Spring Boot jars (META-INF/sbom/, Spring Boot 3.3+) and served by running applications (/actuator/sbom), validated and served over the Transparency Exchange API (TEA). A free resource from sbomify (https://sbomify.com/). Source: https://github.com/sbomify/rusty-springboard
 
-Every release with an SBOM has a page at {{ server_root_url }}/package/<groupId>/<artifactId>/<version>, where <groupId> keeps its dots (for example {{ server_root_url }}/package/org.springframework.boot/spring-boot-demo/3.3.0).
+Every release with an SBOM has a page at {{ server_root_url }}/package/<groupId>/<artifactId>/<version>, where <groupId> keeps its dots (for example {{ server_root_url }}/package/org.springframework.boot/spring-boot-demo/3.3.0). A release whose product isn't a Maven artifact (a running application reporting its own PURL) has its page at {{ server_root_url }}/release/<product release UUID>, the UUID TEA discovery returns.
 
 Machine-readable versions of every page:
 

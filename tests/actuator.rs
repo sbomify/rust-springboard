@@ -140,6 +140,68 @@ async fn configured_purl_names_a_non_maven_product() {
         .await
         .unwrap();
     assert_eq!(found.len(), 1);
+
+    // It has a page too, by its product release UUID, listed and in the sitemap.
+    let path = format!("/release/{}", found[0].product_release);
+    let page = reqwest::get(format!("{}{path}", server.root)).await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.text()
+            .await
+            .unwrap()
+            .replace("&#x2f;", "/")
+            .contains("pkg:generic/acme-orders@2.1.0")
+    );
+    let md = reqwest::get(format!("{}{path}.md", server.root)).await.unwrap();
+    assert_eq!(md.status(), 200);
+    assert_eq!(md.headers()["x-robots-tag"], "noindex");
+    let store = server.resolver.store().clone();
+    rusty_springboard::pages::refresh(&store).await.unwrap();
+    let listing = reqwest::get(format!("{}/packages.md", server.root))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listing.contains(&path), "{listing}");
+    let shard = reqwest::get(format!("{}/sitemap-1.xml", server.root))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(shard.contains(&path));
+    assert_eq!(
+        reqwest::get(format!("{}/release/not-a-uuid", server.root))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn a_maven_release_uuid_redirects_to_its_package_page() {
+    let app = MockServer::start().await;
+    actuator(&app, cyclonedx("com.example", "orders", "2.1.0")).await;
+    let server = start(None, |_| {}).await;
+    server.resolver.poll_target(&target(&app, "")).await.unwrap();
+    let found = server
+        .service()
+        .discover_identifier(None, Some("pkg:maven/com.example/orders@2.1.0"))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("{}/release/{}.json", server.root, found[0].product_release))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 301);
+    assert_eq!(resp.headers()["location"], "/package/com.example/orders/2.1.0.json");
 }
 
 #[tokio::test]
