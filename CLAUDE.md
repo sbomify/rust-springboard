@@ -83,7 +83,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 
 ## Deployment
 
-`deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
+`deploy/` has the systemd unit (one service: everything runs in-process), `setup.sh` and `env.example`. The `Dockerfile` pins both base images by digest (update them together with `crane digest`); builds go through `.github/scripts/build-image.sh` (BuildKit pinned by digest, `SOURCE_DATE_EPOCH` = commit time, `rewrite-timestamp`): reproducible, and PRs that touch the image check it by building twice. `.github/workflows/release.yml` attaches attested binary tarballs (the `binary` stage) to each release. `.github/workflows/image.yml` builds, smoke-tests (`.github/scripts/smoke-test-image.sh`), pushes and attests it on a published release whose tag equals Cargo.toml's version. First-party actions only, pinned by SHA.
 
 ## Conformance
 

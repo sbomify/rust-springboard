@@ -449,12 +449,27 @@ docker exec springboard rusty-springboard queue status
 - **What's in it.** The image is distroless (glibc, `libstdc++`, CA certificates, no shell) and runs as user `65532`. State lives in the `/data` volume.
 - **Health and scanning.** A `HEALTHCHECK` runs `rusty-springboard health`. Vulnerability scanning is off in the image; mount `osv-scanner` and set `SPRINGBOARD_OSV_SCANNER_PATH` to turn it on.
 - **How it's built.** `.github/workflows/image.yml` builds it from base images pinned by digest, using only first-party actions. It runs for every published final release (tag `vX.Y.Z` equal to `Cargo.toml`'s version, CalVer `YY.MM.PATCH` as in libtea-rs). It smoke-tests the image, pushes one tag (tags are never moved), and attests both its build provenance and a CycloneDX SBOM of the crate. Pull requests that change the image build and smoke-test it, without pushing.
+- **Reproducible.** The image is built with BuildKit (pinned by digest), with `SOURCE_DATE_EPOCH` set to the commit time and every timestamp rewritten to it (`.github/scripts/build-image.sh`). The same commit therefore gives the same image digest. Pull requests that change the image build it twice from scratch and fail if the two digests differ, so anyone can rebuild a published tag and compare.
 
 Check an image before running it:
 
 ```bash
 gh attestation verify oci://ghcr.io/sbomify/rusty-springboard:VERSION --repo sbomify/rusty-springboard \
   --signer-workflow sbomify/rusty-springboard/.github/workflows/image.yml
+```
+
+### Release binaries
+
+Every published release also carries `rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `…-aarch64-unknown-linux-gnu.tar.gz`, with `SHA256SUMS`, built by `.github/workflows/release.yml`.
+- **Build.** Each binary is the Dockerfile's `binary` stage, built natively on each architecture. The build is reproducible, and the tarball is too (sorted entries, fixed owner and mtime, `gzip -n`).
+- **Requirements.** A glibc Linux as new as Debian 12, and `libstdc++`.
+- **Attestation.** The tarballs and `SHA256SUMS` carry a build provenance attestation.
+
+```bash
+gh attestation verify rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz --repo sbomify/rusty-springboard \
+  --signer-workflow sbomify/rusty-springboard/.github/workflows/release.yml
+tar -xzf rusty-springboard-VERSION-x86_64-unknown-linux-gnu.tar.gz
+sudo ./deploy/setup.sh rusty-springboard-VERSION-x86_64-unknown-linux-gnu/rusty-springboard
 ```
 
 ### Backups

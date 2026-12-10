@@ -1,6 +1,9 @@
 # rusty-springboard container image.
 #
-# Built by .github/workflows/image.yml; both base images are pinned by digest. The runtime is
+# Built by .github/workflows/image.yml (the image) and release.yml (the `binary` stage, for the
+# release tarballs); both base images are pinned by digest. Reproducible: built with BuildKit,
+# SOURCE_DATE_EPOCH set to the commit time and `rewrite-timestamp=true`, the same commit gives the
+# same image digest and the same binary, and image.yml checks that by building twice. The runtime is
 # distroless cc (glibc, libstdc++ for DuckDB, CA certificates, tzdata; no shell), run as the
 # non-root user 65532. State lives in the /data volume: springboard.duckdb and sboms/.
 #
@@ -12,6 +15,11 @@ ARG BUILD_IMAGE=rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07e
 ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 FROM ${BUILD_IMAGE} AS build
+# The commit time: no timestamp of the build itself ends up in the binary or the image.
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    CARGO_INCREMENTAL=0 \
+    CARGO_TERM_COLOR=never
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
@@ -21,6 +29,10 @@ COPY schemas schemas
 RUN cargo build --release --locked \
     && strip target/release/rusty-springboard \
     && install -d -o 65532 -g 65532 -m 0750 /data
+
+# The binary alone, for the release tarballs: `docker buildx build --target binary --output type=local,...`.
+FROM scratch AS binary
+COPY --from=build /src/target/release/rusty-springboard /rusty-springboard
 
 FROM ${RUNTIME_IMAGE}
 ARG VERSION=dev
