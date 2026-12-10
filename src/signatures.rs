@@ -24,7 +24,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::maven::{FetchError, read_bounded};
+use crate::maven::{FetchError, RepoAuth, authorize, read_bounded};
 use crate::models::Seconds;
 
 /// Largest `.asc` read.
@@ -312,10 +312,13 @@ impl Keyserver {
 }
 
 /// A file's detached signature from the repository; `Ok(None)` when there is no `.asc`.
-pub async fn fetch_signature(client: &reqwest::Client, file_url: &str) -> Result<Option<Vec<u8>>, FetchError> {
+pub async fn fetch_signature(
+    client: &reqwest::Client,
+    auth: Option<&RepoAuth>,
+    file_url: &str,
+) -> Result<Option<Vec<u8>>, FetchError> {
     let url = format!("{file_url}.asc");
-    let resp = client
-        .get(&url)
+    let resp = authorize(auth, client.get(&url), &url)
         .send()
         .await
         .map_err(|e| FetchError(format!("{url}: {e}")))?;
@@ -341,13 +344,13 @@ pub enum Streamed {
 /// blocking pool: never in memory whole, never on disk. At most `max` bytes.
 pub async fn verify_download(
     client: &reqwest::Client,
+    auth: Option<&RepoAuth>,
     url: &str,
     max: u64,
     signature: Signature,
     signer: Signer,
 ) -> Result<Streamed, FetchError> {
-    let resp = client
-        .get(url)
+    let resp = authorize(auth, client.get(url), url)
         .send()
         .await
         .map_err(|e| FetchError(format!("{url}: {e}")))?;
@@ -425,9 +428,13 @@ impl Read for ChannelReader {
 }
 
 /// Download a small file whole (a `.pom`), at most `max` bytes; `Ok(None)` if missing or larger.
-pub async fn fetch_small(client: &reqwest::Client, url: &str, max: u64) -> Result<Option<Vec<u8>>, FetchError> {
-    let resp = client
-        .get(url)
+pub async fn fetch_small(
+    client: &reqwest::Client,
+    auth: Option<&RepoAuth>,
+    url: &str,
+    max: u64,
+) -> Result<Option<Vec<u8>>, FetchError> {
+    let resp = authorize(auth, client.get(url), url)
         .send()
         .await
         .map_err(|e| FetchError(format!("{url}: {e}")))?;

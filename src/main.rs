@@ -71,10 +71,10 @@ fn build(settings: &Settings) -> Result<Resolver, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let store = Store::open(&settings.database_path, &settings.sbom_dir).map_err(|e| e.to_string())?;
-    let maven = settings
-        .maven_repository_url
-        .clone()
-        .map(|url| MavenRepository::new(url, client.clone(), settings.max_archive_bytes));
+    let maven = settings.maven_repository_url.clone().map(|url| {
+        MavenRepository::new(url, client.clone(), settings.max_archive_bytes)
+            .with_credential(settings.maven_credential.clone())
+    });
     Ok(Resolver::new(store, maven, client, settings))
 }
 

@@ -136,6 +136,8 @@ struct SignatureContext {
     client: reqwest::Client,
     max_archive_bytes: u64,
     key_recheck: Duration,
+    /// The repository's credential: jars, POMs and their `.asc` live there.
+    auth: Option<crate::maven::RepoAuth>,
 }
 
 /// Resolves releases on demand, runs the work queue, and polls actuator targets. Cheap to clone.
@@ -147,6 +149,7 @@ impl Resolver {
     /// Nothing runs until [`Resolver::spawn_worker`].
     #[must_use]
     pub fn new(store: Store, maven: Option<MavenRepository>, client: reqwest::Client, settings: &Settings) -> Self {
+        let repo_auth = maven.as_ref().and_then(|m| m.auth().cloned());
         Self(Arc::new(Inner {
             store,
             maven,
@@ -181,6 +184,7 @@ impl Resolver {
                     client,
                     max_archive_bytes: settings.max_archive_bytes,
                     key_recheck: settings.key_recheck_interval,
+                    auth: repo_auth,
                 }
             }),
         }))
@@ -554,7 +558,7 @@ impl Resolver {
     ) -> Result<(SignatureStatus, Option<(String, String)>), FetchError> {
         let failed =
             |reason: String, fingerprint: Option<String>| (SignatureStatus::Failed { reason, fingerprint }, None);
-        let Some(asc) = signatures::fetch_signature(&ctx.client, url).await? else {
+        let Some(asc) = signatures::fetch_signature(&ctx.client, ctx.auth.as_ref(), url).await? else {
             return Ok((SignatureStatus::NotAvailable, None));
         };
         let signature = match signatures::parse_signature(&asc) {
@@ -583,7 +587,16 @@ impl Resolver {
         let signed_at = signature.created().map(|t| i64::from(t.as_secs()));
         let verdict = match max {
             Some(max) => {
-                match signatures::verify_download(&ctx.client, url, max, signature, checked.signer.clone()).await? {
+                match signatures::verify_download(
+                    &ctx.client,
+                    ctx.auth.as_ref(),
+                    url,
+                    max,
+                    signature,
+                    checked.signer.clone(),
+                )
+                .await?
+                {
                     Streamed::Done(v) => v,
                     Streamed::TooLarge => {
                         let reason = format!("the file is over {max} bytes (SPRINGBOARD_MAX_ARCHIVE_BYTES)");
@@ -595,10 +608,12 @@ impl Resolver {
                     }
                 }
             }
-            None => match signatures::fetch_small(&ctx.client, url, signatures::MAX_POM_BYTES).await? {
-                Some(bytes) => signatures::verify(&signature, &checked.signer, bytes.as_slice()),
-                None => return Ok((SignatureStatus::NotAvailable, None)),
-            },
+            None => {
+                match signatures::fetch_small(&ctx.client, ctx.auth.as_ref(), url, signatures::MAX_POM_BYTES).await? {
+                    Some(bytes) => signatures::verify(&signature, &checked.signer, bytes.as_slice()),
+                    None => return Ok((SignatureStatus::NotAvailable, None)),
+                }
+            }
         };
         Ok(match verdict {
             Ok(()) => (

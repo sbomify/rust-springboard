@@ -349,3 +349,95 @@ async fn streams_a_large_sbom_end_to_end() {
     assert_eq!(resp.content_length(), Some(sbom.len() as u64));
     assert_eq!(resp.bytes().await.unwrap(), sbom);
 }
+
+/// A private repository: every request without the credential is refused.
+async fn private_repo(expected: &'static str) -> MockServer {
+    use wiremock::{Mock, ResponseTemplate};
+    let repo = MockServer::start().await;
+    Mock::given(move |r: &wiremock::Request| {
+        r.headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected)
+    })
+    .respond_with(ResponseTemplate::new(401))
+    .with_priority(1)
+    .mount(&repo)
+    .await;
+    publish(
+        &repo,
+        JAR,
+        spring_boot_jar(Some(&cyclonedx("com.example", "demo", "1.0.0"))),
+        true,
+        Duration::ZERO,
+    )
+    .await;
+    repo
+}
+
+#[tokio::test]
+async fn private_repository_with_basic_auth() {
+    // "reader:s3cret"
+    let repo = private_repo("Basic cmVhZGVyOnMzY3JldA==").await;
+    let keyserver = MockServer::start().await;
+    let ks = format!("{}/", keyserver.uri());
+    let server = start(Some(&repo), move |s| {
+        s.maven_credential = Some(rusty_springboard::maven::Credential::Basic {
+            username: "reader".into(),
+            password: "s3cret".into(),
+        });
+        s.keyserver_url = ks.parse().unwrap();
+    })
+    .await;
+    let found = server.service().discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = server
+        .service()
+        .get_product_release(found[0].product_release)
+        .await
+        .unwrap();
+    assert_eq!(release.latest_collection.artifacts.len(), 1);
+
+    // The signature check asks the repository for the .asc (with the credential) and never sends
+    // it anywhere else.
+    common::eventually("the signature check", || async {
+        repo.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path().ends_with(".jar.asc"))
+    })
+    .await;
+    for r in repo.received_requests().await.unwrap() {
+        assert!(
+            r.headers.contains_key("authorization"),
+            "{} without the credential",
+            r.url
+        );
+    }
+    for r in keyserver.received_requests().await.unwrap() {
+        assert!(
+            !r.headers.contains_key("authorization"),
+            "the keyserver got the credential"
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_repository_with_a_token_and_without_one() {
+    let repo = private_repo("Bearer t0ken").await;
+    let server = start(Some(&repo), |s| {
+        s.maven_credential = Some(rusty_springboard::maven::Credential::Bearer("t0ken".into()));
+    })
+    .await;
+    assert_eq!(
+        server
+            .service()
+            .discover_identifier(None, Some(PURL))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Without it, the repository's 401 is an upstream failure, not "no such release".
+    let anonymous = start(Some(&repo), |_| {}).await;
+    let coords = rusty_springboard::purl::MavenCoordinates::parse(PURL).unwrap();
+    assert!(anonymous.resolver.release(&coords).await.is_err());
+}

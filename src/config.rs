@@ -43,6 +43,9 @@ pub struct Settings {
     pub bind: SocketAddr,
     /// Maven repository to read jars from; `None` (an empty variable) turns Maven lookups off.
     pub maven_repository_url: Option<Url>,
+    /// Credential for the Maven repository (a private Nexus or Artifactory), sent only to URLs under
+    /// it.
+    pub maven_credential: Option<crate::maven::Credential>,
     /// How long a lookup of an unknown release waits for it to be resolved before answering `503`.
     pub resolve_wait: Duration,
     /// Lookups queued (interactive jobs), past which new lookups are shed with `503`.
@@ -104,6 +107,7 @@ impl Default for Settings {
             server_root_url: "http://localhost:8000".to_owned(),
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
             maven_repository_url: Some(Url::parse("https://repo1.maven.org/maven2/").expect("valid URL")),
+            maven_credential: None,
             resolve_wait: Duration::from_secs(20),
             max_pending_lookups: 500,
             worker_concurrency: 16,
@@ -171,6 +175,47 @@ impl Settings {
                 let v = if v.ends_with('/') { v } else { format!("{v}/") };
                 Some(Url::parse(&v).map_err(|e| invalid(&name, e))?)
             };
+        }
+        // A secret from VAR, or from the file VAR_FILE names (systemd credentials, Docker secrets).
+        let secret = |key: &str| -> Result<Option<String>, ConfigError> {
+            if let Some((name, path)) = get(&format!("{key}_FILE")) {
+                let v = std::fs::read_to_string(path.trim()).map_err(|e| invalid(&name, e))?;
+                return Ok(Some(v.trim_end_matches(['\r', '\n']).to_owned()).filter(|v| !v.is_empty()));
+            }
+            Ok(get(key).map(|(_, v)| v).filter(|v| !v.is_empty()))
+        };
+        let username = get("MAVEN_USERNAME").map(|(_, v)| v).filter(|v| !v.is_empty());
+        let password = secret("MAVEN_PASSWORD")?;
+        let token = secret("MAVEN_TOKEN")?;
+        s.maven_credential = match (username, password, token) {
+            (None, None, None) => None,
+            (None, None, Some(token)) => Some(crate::maven::Credential::Bearer(token)),
+            (Some(username), password, None) => Some(crate::maven::Credential::Basic {
+                username,
+                password: password.unwrap_or_default(),
+            }),
+            (None, Some(_), None) => {
+                return Err(invalid(
+                    &format!("{ENV_PREFIX}MAVEN_PASSWORD"),
+                    "needs SPRINGBOARD_MAVEN_USERNAME",
+                ));
+            }
+            (_, _, Some(_)) => {
+                return Err(invalid(
+                    &format!("{ENV_PREFIX}MAVEN_TOKEN"),
+                    "give either a token or a user name and password, not both",
+                ));
+            }
+        };
+        if s.maven_credential.is_some()
+            && let Some(url) = &s.maven_repository_url
+            && url.scheme() != "https"
+            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Err(invalid(
+                &format!("{ENV_PREFIX}MAVEN_REPOSITORY_URL"),
+                "credentials are only sent over https (or to localhost)",
+            ));
         }
         let secs = |key: &str, into: &mut Duration| -> Result<(), ConfigError> {
             if let Some((name, v)) = get(key) {
@@ -339,6 +384,47 @@ mod tests {
     fn from(vars: &[(&str, &str)]) -> Result<Settings, ConfigError> {
         let map: HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         Settings::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn maven_credentials() {
+        use crate::maven::Credential;
+        assert_eq!(from(&[]).unwrap().maven_credential, None);
+        assert_eq!(
+            from(&[("SPRINGBOARD_MAVEN_USERNAME", "u"), ("SPRINGBOARD_MAVEN_PASSWORD", "p")])
+                .unwrap()
+                .maven_credential,
+            Some(Credential::Basic {
+                username: "u".into(),
+                password: "p".into()
+            })
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "t0ken\n").unwrap();
+        assert_eq!(
+            from(&[("SPRINGBOARD_MAVEN_TOKEN_FILE", file.to_str().unwrap())])
+                .unwrap()
+                .maven_credential,
+            Some(Credential::Bearer("t0ken".into()))
+        );
+        assert!(from(&[("SPRINGBOARD_MAVEN_PASSWORD", "p")]).is_err());
+        assert!(from(&[("SPRINGBOARD_MAVEN_USERNAME", "u"), ("SPRINGBOARD_MAVEN_TOKEN", "t")]).is_err());
+        // Never over plain http, except to localhost.
+        assert!(
+            from(&[
+                ("SPRINGBOARD_MAVEN_REPOSITORY_URL", "http://nexus.example.com/repo"),
+                ("SPRINGBOARD_MAVEN_TOKEN", "t")
+            ])
+            .is_err()
+        );
+        assert!(
+            from(&[
+                ("SPRINGBOARD_MAVEN_REPOSITORY_URL", "http://localhost:8081/repo"),
+                ("SPRINGBOARD_MAVEN_TOKEN", "t")
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

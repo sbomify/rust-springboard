@@ -91,6 +91,12 @@ General JSON Schema validators load the whole document. An SBOM is untrusted inp
 
 No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents: all 110 valid CycloneDX documents and both SPDX examples pass, and 65 of the 66 invalid CycloneDX documents are rejected. The one that isn't has duplicate `bom-ref`s.
 
+### Private repositories
+
+Point `SPRINGBOARD_MAVEN_REPOSITORY_URL` at a Nexus or Artifactory repository and give it a credential: `SPRINGBOARD_MAVEN_USERNAME` and `SPRINGBOARD_MAVEN_PASSWORD`, or `SPRINGBOARD_MAVEN_TOKEN`. The `_FILE` variants read the secret from a file.
+
+The credential goes only to URLs under the repository's base URL (same scheme, host, port and path prefix). That covers jars, range reads, checksums, `maven-metadata.xml`, POMs and `.asc` files. It never goes to a redirect target elsewhere, the keyserver, OSV or PostHog. Credentials are refused over plain `http`, except to `localhost`.
+
 ### Signature verification
 
 Maven Central requires an OpenPGP signature beside every file it publishes (`<file>.asc`). rusty-springboard checks the signature of every stored jar, and of its `.pom`. This is the Maven counterpart of pypi-tea's PEP 740 attestations.
@@ -143,6 +149,9 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_SERVER_ROOT_URL` | `http://localhost:8000` | Public root URL, used in discovery responses and `Content-Location` |
 | `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
 | `SPRINGBOARD_MAVEN_REPOSITORY_URL` | `https://repo1.maven.org/maven2/` | Repository to read jars from; empty turns Maven lookups off |
+| `SPRINGBOARD_MAVEN_USERNAME`, `SPRINGBOARD_MAVEN_PASSWORD` | unset | HTTP Basic credential for a private repository (Nexus, Artifactory, or a user token) |
+| `SPRINGBOARD_MAVEN_TOKEN` | unset | Bearer token for a private repository, instead of a user name and password |
+| `SPRINGBOARD_MAVEN_PASSWORD_FILE`, `SPRINGBOARD_MAVEN_TOKEN_FILE` | unset | Read the password or token from a file (systemd credentials, Docker secrets) |
 | `SPRINGBOARD_RESOLVE_WAIT_SECONDS` | `20` | How long a lookup of an unknown release waits |
 | `SPRINGBOARD_MAX_PENDING_LOOKUPS` | `500` | Lookups queued before new ones are shed |
 | `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Jobs and actuator polls talking to upstream at once |

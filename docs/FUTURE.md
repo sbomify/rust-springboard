@@ -12,7 +12,6 @@ What pypi-tea does that rusty-springboard doesn't yet, and other things left out
 - **CycloneDX sidecar SBOMs** published next to jars (`<artifact>-<version>-cyclonedx.json`) by the CycloneDX Maven plugin, for projects that publish the SBOM rather than embed it.
 - **Snapshot versions**, which repositories publish under timestamped file names listed in `maven-metadata.xml`.
 - **Nested SBOMs**: SBOMs inside `BOOT-INF/lib/*.jar` dependencies.
-- **Repository authentication** for private Nexus or Artifactory instances.
 - **Separate API and worker processes**, as pypi-tea has. DuckDB allows one writing process, so the queue runs inside the server; scaling out would need a different database.
 - **Schema validation of XML and tag-value SBOMs** (CycloneDX XML, SPDX tag-value and RDF), and of SPDX 3. Only CycloneDX JSON 1.4–1.6 and SPDX JSON 2.2–2.3 are checked. `uniqueItems`, `iri-reference` / `idn-email` formats, and rules no schema keyword expresses (unique `bom-ref`s) aren't checked either.
 - **Signatures beyond the main jar and POM**: classifier jars are checked the same way (they are their own components), but `-sources` / `-javadoc` jars and `.module` files aren't. Signing keys aren't matched against any list of trusted keys per groupId.

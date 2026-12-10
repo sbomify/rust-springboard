@@ -73,6 +73,80 @@ pub(crate) async fn stream_bounded(
     Ok(true)
 }
 
+/// A credential for a private repository (Nexus, Artifactory, ...).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// HTTP Basic: a user name and password (or an Artifactory/Nexus user token).
+    Basic {
+        /// User name.
+        username: String,
+        /// Password.
+        password: String,
+    },
+    /// `Authorization: Bearer <token>`.
+    Bearer(String),
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { username, .. } => write!(f, "Basic({username}, <redacted>)"),
+            Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+        }
+    }
+}
+
+/// Where a credential may be sent: only URLs under the repository's base (same scheme, host and
+/// port, and under its path), never a redirect target elsewhere, a keyserver or PostHog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoAuth {
+    base: Url,
+    credential: Credential,
+}
+
+impl RepoAuth {
+    /// A credential for the repository at `base`.
+    #[must_use]
+    pub fn new(base: Url, credential: Credential) -> Self {
+        Self { base, credential }
+    }
+
+    /// Whether `url` is under the repository base.
+    #[must_use]
+    pub fn covers(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|u| {
+            u.scheme() == self.base.scheme()
+                && u.host_str() == self.base.host_str()
+                && u.port_or_known_default() == self.base.port_or_known_default()
+                && u.path().starts_with(self.base.path())
+        })
+    }
+
+    /// `request` with the credential, if `url` is under the repository base.
+    #[must_use]
+    pub fn apply(&self, request: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+        if !self.covers(url) {
+            return request;
+        }
+        match &self.credential {
+            Credential::Basic { username, password } => request.basic_auth(username, Some(password)),
+            Credential::Bearer(token) => request.bearer_auth(token),
+        }
+    }
+}
+
+/// `request`, with `auth`'s credential if it covers `url`.
+pub(crate) fn authorize(
+    auth: Option<&RepoAuth>,
+    request: reqwest::RequestBuilder,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    match auth {
+        Some(a) => a.apply(request, url),
+        None => request,
+    }
+}
+
 /// Parse an HTTP date (`Last-Modified`).
 #[must_use]
 pub fn parse_http_date(value: &str) -> Option<Seconds> {
@@ -85,6 +159,8 @@ pub enum RemoteSource {
     Ranged {
         /// HTTP client.
         client: reqwest::Client,
+        /// The repository's credential.
+        auth: Option<RepoAuth>,
         /// Archive URL.
         url: String,
         /// File size.
@@ -121,12 +197,11 @@ impl ByteSource for RemoteSource {
                 file.read_exact(&mut buf).await.map_err(io)?;
                 Ok(buf)
             }
-            Self::Ranged { client, url, .. } => {
+            Self::Ranged { client, url, auth, .. } => {
                 if len == 0 {
                     return Ok(Vec::new());
                 }
-                let resp = client
-                    .get(url)
+                let resp = authorize(auth.as_ref(), client.get(url), url)
                     .header(RANGE, format!("bytes={offset}-{}", offset + len - 1))
                     .send()
                     .await
@@ -174,6 +249,7 @@ pub struct MavenRepository {
     base: Url,
     client: reqwest::Client,
     max_archive_bytes: u64,
+    auth: Option<RepoAuth>,
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -191,7 +267,26 @@ impl MavenRepository {
             base,
             client,
             max_archive_bytes,
+            auth: None,
         }
+    }
+
+    /// The same repository, sending `credential` with every request under its base.
+    #[must_use]
+    pub fn with_credential(mut self, credential: Option<Credential>) -> Self {
+        self.auth = credential.map(|c| RepoAuth::new(self.base.clone(), c));
+        self
+    }
+
+    /// The repository's credential, for other requests to it (signatures).
+    #[must_use]
+    pub fn auth(&self) -> Option<&RepoAuth> {
+        self.auth.as_ref()
+    }
+
+    /// A GET of `url`, with the credential if it is under the base.
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        authorize(self.auth.as_ref(), self.client.get(url), url)
     }
 
     /// The URL of the archive `coords` names, if it has a version.
@@ -216,7 +311,6 @@ impl MavenRepository {
         };
         let url = url.to_string();
         let resp = self
-            .client
             .get(&url)
             .header(RANGE, format!("bytes=-{TAIL_BYTES}"))
             .send()
@@ -243,6 +337,7 @@ impl MavenRepository {
                     .ok_or_else(|| FetchError(format!("{url}: range body does not match Content-Range")))?;
                 let source = RemoteSource::Ranged {
                     client: self.client.clone(),
+                    auth: self.auth.clone(),
                     url: url.clone(),
                     size,
                 };
@@ -308,12 +403,7 @@ impl MavenRepository {
             ("sha1", ChecksumAlgorithm::Sha1, 40),
         ] {
             let url = format!("{archive_url}.{ext}");
-            let resp = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| FetchError::http(&url, &e))?;
+            let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
             match resp.status() {
                 StatusCode::OK => {}
                 s if s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS => continue,
@@ -350,12 +440,7 @@ impl MavenRepository {
             .join(&path)
             .map_err(|e| FetchError(format!("{path}: {e}")))?
             .to_string();
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| FetchError::http(&url, &e))?;
+        let resp = self.get(&url).send().await.map_err(|e| FetchError::http(&url, &e))?;
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
@@ -436,6 +521,31 @@ mod tests {
 </metadata>";
         assert_eq!(metadata_versions(xml), ["1.0", "1.1", "2.0", "2.1-SNAPSHOT"]);
         assert_eq!(metadata_versions("<metadata/>"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn credentials_stay_under_the_base() {
+        let auth = RepoAuth::new(
+            Url::parse("https://nexus.example.com/repository/maven/").unwrap(),
+            Credential::Bearer("t".into()),
+        );
+        assert!(auth.covers("https://nexus.example.com/repository/maven/g/a/1/a-1.jar"));
+        assert!(auth.covers("https://nexus.example.com:443/repository/maven/x.asc"));
+        assert!(!auth.covers("https://nexus.example.com/repository/other/x"));
+        assert!(!auth.covers("http://nexus.example.com/repository/maven/x"));
+        assert!(!auth.covers("https://nexus.example.com:8443/repository/maven/x"));
+        assert!(!auth.covers("https://keys.openpgp.org/vks/v1/by-fingerprint/AB"));
+        assert!(!format!("{:?}", Credential::Bearer("secret".into())).contains("secret"));
+        assert!(
+            !format!(
+                "{:?}",
+                Credential::Basic {
+                    username: "u".into(),
+                    password: "secret".into()
+                }
+            )
+            .contains("secret")
+        );
     }
 
     #[test]

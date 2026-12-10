@@ -250,10 +250,10 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
     };
     configure(&mut settings);
     let client = reqwest::Client::new();
-    let repo = settings
-        .maven_repository_url
-        .clone()
-        .map(|url| MavenRepository::new(url, client.clone(), settings.max_archive_bytes));
+    let repo = settings.maven_repository_url.clone().map(|url| {
+        MavenRepository::new(url, client.clone(), settings.max_archive_bytes)
+            .with_credential(settings.maven_credential.clone())
+    });
     let sbom_dir = tempfile::tempdir().unwrap();
     let resolver = Resolver::new(Store::in_memory(sbom_dir.path()).unwrap(), repo, client, &settings);
     resolver.spawn_worker().await.unwrap();
