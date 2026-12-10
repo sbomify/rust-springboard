@@ -45,9 +45,9 @@ pub struct Settings {
     pub maven_repository_url: Option<Url>,
     /// How long a lookup of an unknown release waits for it to be resolved before answering `503`.
     pub resolve_wait: Duration,
-    /// Releases being resolved at once, past which new lookups are shed with `503`.
+    /// Lookups queued (interactive jobs), past which new lookups are shed with `503`.
     pub max_pending_lookups: usize,
-    /// Upstream resolutions (jars or actuator targets) run at once.
+    /// Jobs and actuator polls run at once.
     pub worker_concurrency: usize,
     /// Hard deadline of one API request.
     pub request_timeout: Duration,
@@ -61,6 +61,11 @@ pub struct Settings {
     pub actuator_targets: Option<PathBuf>,
     /// How often actuator targets are polled.
     pub actuator_poll_interval: Duration,
+    /// How often every known product is checked for new versions; zero turns the scheduled refresh off.
+    pub refresh_interval: Duration,
+    /// Listen address of the admin API (queue status, refresh, backfill); loopback only. `None` (an
+    /// empty variable) turns it off.
+    pub admin_bind: Option<SocketAddr>,
 }
 
 impl Default for Settings {
@@ -80,6 +85,8 @@ impl Default for Settings {
             upstream_timeout: Duration::from_secs(30),
             actuator_targets: None,
             actuator_poll_interval: Duration::from_secs(900),
+            refresh_interval: Duration::from_secs(7 * 86_400),
+            admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 8001))),
         }
     }
 }
@@ -133,6 +140,19 @@ impl Settings {
         secs("MISSING_RETRY_SECONDS", &mut s.missing_retry)?;
         secs("UPSTREAM_TIMEOUT_SECONDS", &mut s.upstream_timeout)?;
         secs("ACTUATOR_POLL_SECONDS", &mut s.actuator_poll_interval)?;
+        secs("REFRESH_INTERVAL_SECONDS", &mut s.refresh_interval)?;
+        if let Some((name, v)) = get("ADMIN_BIND") {
+            s.admin_bind = if v.trim().is_empty() {
+                None
+            } else {
+                let addr: SocketAddr = v.parse().map_err(|e| invalid(&name, e))?;
+                // The admin API has no authentication: only this host may reach it.
+                if !addr.ip().is_loopback() {
+                    return Err(invalid(&name, "must be a loopback address (127.0.0.1 or [::1])"));
+                }
+                Some(addr)
+            };
+        }
         let count = |key: &str, into: &mut usize| -> Result<(), ConfigError> {
             if let Some((name, v)) = get(key) {
                 let n: usize = v.parse().map_err(|e| invalid(&name, e))?;
@@ -250,6 +270,8 @@ mod tests {
             "https://repo1.maven.org/maven2/"
         );
         assert_eq!(s.worker_concurrency, 16);
+        assert_eq!(s.refresh_interval, Duration::from_secs(604_800));
+        assert_eq!(s.admin_bind.unwrap().to_string(), "127.0.0.1:8001");
     }
 
     #[test]
@@ -284,6 +306,14 @@ mod tests {
         assert!(from(&[("SPRINGBOARD_WORKER_CONCURRENCY", "0")]).is_err());
         assert!(from(&[("SPRINGBOARD_RESOLVE_WAIT_SECONDS", "soon")]).is_err());
         assert!(from(&[("SPRINGBOARD_SERVER_ROOT_URL", "not a url")]).is_err());
+        assert!(from(&[("SPRINGBOARD_ADMIN_BIND", "0.0.0.0:8001")]).is_err());
+        assert!(from(&[("SPRINGBOARD_ADMIN_BIND", "")]).unwrap().admin_bind.is_none());
+        assert!(
+            from(&[("SPRINGBOARD_ADMIN_BIND", "[::1]:9001")])
+                .unwrap()
+                .admin_bind
+                .is_some()
+        );
     }
 
     #[test]

@@ -9,6 +9,8 @@
 //! | `sboms` | Each artifact's media type and the SHA-256 of its content in the [`BlobStore`] |
 //! | `entities` | Every TEA UUID served, and what it names |
 //! | `missing` | Archives the repository doesn't have, and when that was last checked |
+//! | `jobs` | The work queue (see [`crate::jobs`]): one row per key, with priority, lease and retry state |
+//! | `meta` | Small server state, such as when the last scheduled refresh ran |
 //!
 //! Every list is read in index order with keyset cursors, never `OFFSET`.
 
@@ -20,6 +22,7 @@ use duckdb::{Connection, OptionalExt, params};
 use uuid::Uuid;
 
 use crate::blobs::{BlobError, BlobStore, StagedBlob};
+use crate::jobs::{self, Job, NewJob, PriorityDepth, QueueStatus};
 use crate::models::{ComponentRecord, Entity, EntityKind, ReleaseRecord, Seconds};
 use crate::uuids;
 
@@ -89,6 +92,25 @@ CREATE TABLE IF NOT EXISTS missing (
     key VARCHAR PRIMARY KEY,
     checked_at BIGINT NOT NULL
 );
+CREATE SEQUENCE IF NOT EXISTS jobs_seq START 1;
+-- Only the key is indexed: DuckDB rewrites an indexed column's row on update, and a claim updates the
+-- lease columns of one row per job. The queue is scanned in (priority, seq) order to claim.
+CREATE TABLE IF NOT EXISTS jobs (
+    key VARCHAR PRIMARY KEY,
+    kind VARCHAR NOT NULL,
+    purl VARCHAR NOT NULL,
+    priority BIGINT NOT NULL,
+    seq BIGINT NOT NULL DEFAULT nextval('jobs_seq'),
+    enqueued_at BIGINT NOT NULL,
+    not_before BIGINT NOT NULL DEFAULT 0,
+    claimed_until BIGINT NOT NULL DEFAULT 0,
+    attempts BIGINT NOT NULL DEFAULT 0,
+    last_error VARCHAR
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key VARCHAR PRIMARY KEY,
+    value VARCHAR NOT NULL
+);
 ";
 
 /// The database and the SBOM blob store. Cheap to clone; one connection, serialised by a mutex. Use
@@ -131,6 +153,60 @@ fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<Compon
         component.first_seen = decode_record(&previous)?.first_seen;
     }
     Ok(component)
+}
+
+/// What queueing an interactive lookup did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    /// The component is stored already; nothing was queued.
+    Stored,
+    /// The archive is known to be missing; nothing was queued.
+    Missing,
+    /// Queued, or already queued and now at interactive priority.
+    Queued,
+    /// Too many interactive jobs are queued; nothing was queued.
+    Overloaded,
+}
+
+// Queueing a key that is queued already raises its priority, and a raise drops any retry delay.
+const UPSERT_JOB: &str = "INSERT INTO jobs (key, kind, purl, priority, enqueued_at) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (key) DO UPDATE SET
+         not_before = CASE WHEN excluded.priority < jobs.priority THEN 0 ELSE jobs.not_before END,
+         priority = least(jobs.priority, excluded.priority)";
+
+fn upsert_job(c: &Connection, job: &NewJob, priority: i64, at: Seconds) -> Result<()> {
+    c.prepare_cached(UPSERT_JOB)?.execute(params![
+        job.key,
+        job.kind.as_str(),
+        job.coords.archive_purl(),
+        priority,
+        at
+    ])?;
+    Ok(())
+}
+
+fn exists(c: &Connection, sql: &str, key: &str) -> Result<bool> {
+    Ok(c.prepare_cached(sql)?
+        .query_row(params![key], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Whether the archive `key` is stored, or was found missing at or after `missing_since`.
+fn known(c: &Connection, key: &str, missing_since: Seconds) -> Result<bool> {
+    if exists(c, "SELECT 1 FROM components WHERE key = $1", key)? {
+        return Ok(true);
+    }
+    Ok(
+        c.prepare_cached("SELECT 1 FROM missing WHERE key = $1 AND checked_at >= $2")?
+            .query_row(params![key, missing_since], |_| Ok(()))
+            .optional()?
+            .is_some(),
+    )
+}
+
+fn count(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
 }
 
 impl Store {
@@ -509,6 +585,201 @@ impl Store {
         self.components_query(sql, params![after, sql_limit(limit)])
     }
 
+    // --- the work queue (see crate::jobs) ---
+
+    /// Queue an interactive lookup of the archive `job` names, unless it is stored, missing since
+    /// `missing_since`, or `max_pending` interactive jobs are queued already (a job already queued
+    /// for this key is always joined).
+    pub fn enqueue_lookup(&self, job: &NewJob, max_pending: usize, missing_since: Seconds) -> Result<Enqueued> {
+        self.with(|c| {
+            if exists(c, "SELECT 1 FROM components WHERE key = $1", &job.key)? {
+                return Ok(Enqueued::Stored);
+            }
+            if known(c, &job.key, missing_since)? {
+                return Ok(Enqueued::Missing);
+            }
+            let queued = exists(
+                c,
+                &format!(
+                    "SELECT 1 FROM jobs WHERE key = $1 AND priority = {}",
+                    jobs::PRIORITY_INTERACTIVE
+                ),
+                &job.key,
+            )?;
+            if !queued {
+                let pending: i64 = c
+                    .prepare_cached("SELECT count(*) FROM jobs WHERE priority = $1")?
+                    .query_row(params![jobs::PRIORITY_INTERACTIVE], |r| r.get(0))?;
+                if count(pending) >= max_pending as u64 {
+                    return Ok(Enqueued::Overloaded);
+                }
+            }
+            upsert_job(c, job, jobs::PRIORITY_INTERACTIVE, now())?;
+            Ok(Enqueued::Queued)
+        })
+    }
+
+    /// Queue `jobs` at `priority`, in one transaction, and return how many were queued (or had their
+    /// priority raised). With `skip_known_since`, an archive that is stored, or was found missing at
+    /// or after that time, is skipped.
+    pub fn enqueue(&self, jobs: &[NewJob], priority: i64, skip_known_since: Option<Seconds>) -> Result<u64> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let at = now();
+            let mut queued = 0;
+            for job in jobs {
+                if let Some(since) = skip_known_since
+                    && job.kind == jobs::JobKind::Archive
+                    && known(&tx, &job.key, since)?
+                {
+                    continue;
+                }
+                upsert_job(&tx, job, priority, at)?;
+                queued += 1;
+            }
+            tx.commit()?;
+            Ok(queued)
+        })
+    }
+
+    /// Release every lease, so that work resumes. Only call this at startup: with one writing process,
+    /// a lease that exists then belongs to a process that is gone. Returns how many were released.
+    pub fn release_leases(&self) -> Result<usize> {
+        self.with(|c| Ok(c.execute("UPDATE jobs SET claimed_until = 0 WHERE claimed_until > 0", [])?))
+    }
+
+    /// Claim the next job that is due at `at`: lowest priority first, then first queued. It is leased
+    /// for `lease` and its attempt counted. A row that can't be a job is dropped.
+    pub fn claim(&self, at: Seconds, lease: std::time::Duration) -> Result<Option<Job>> {
+        let until = at.saturating_add(i64::try_from(lease.as_secs()).unwrap_or(i64::MAX));
+        self.with(|c| {
+            loop {
+                let row: Option<(String, String, String, i64, i64)> = c
+                    .prepare_cached(
+                        "UPDATE jobs SET claimed_until = $1, attempts = attempts + 1
+                         WHERE key = (
+                             SELECT key FROM jobs WHERE not_before <= $2 AND claimed_until <= $2
+                             ORDER BY priority, seq LIMIT 1
+                         )
+                         RETURNING key, kind, purl, priority, attempts",
+                    )?
+                    .query_row(params![until, at], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
+                    .optional()?;
+                let Some((key, kind, purl, priority, attempts)) = row else {
+                    return Ok(None);
+                };
+                if let Some(job) = Job::from_row(key.clone(), &kind, &purl, priority, attempts) {
+                    return Ok(Some(job));
+                }
+                tracing::warn!(%key, %kind, %purl, "dropping a queued job that can't be read");
+                c.execute("DELETE FROM jobs WHERE key = $1", params![key])?;
+            }
+        })
+    }
+
+    /// The job `key` is done.
+    pub fn complete_job(&self, key: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM jobs WHERE key = $1", params![key])?;
+            Ok(())
+        })
+    }
+
+    /// The job failed: release it to run again after [`jobs::backoff`], or, once it has had
+    /// [`jobs::MAX_ATTEMPTS`], drop it. Returns whether it was kept.
+    pub fn retry_job(&self, job: &Job, error: &str, at: Seconds) -> Result<bool> {
+        self.with(|c| {
+            if job.attempts >= jobs::MAX_ATTEMPTS {
+                c.execute("DELETE FROM jobs WHERE key = $1", params![job.key])?;
+                return Ok(false);
+            }
+            let delay = i64::try_from(jobs::backoff(job.attempts).as_secs()).unwrap_or(i64::MAX);
+            let error: String = error.chars().take(500).collect();
+            c.execute(
+                "UPDATE jobs SET claimed_until = 0, not_before = $1, last_error = $2 WHERE key = $3",
+                params![at.saturating_add(delay), error, job.key],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Queue depth at `at`.
+    pub fn queue_status(&self, at: Seconds) -> Result<QueueStatus> {
+        self.with(|c| {
+            let priorities: Vec<PriorityDepth> = c
+                .prepare_cached("SELECT priority, count(*) FROM jobs GROUP BY priority ORDER BY priority")?
+                .query_map([], |r| {
+                    Ok(PriorityDepth {
+                        priority: r.get(0)?,
+                        jobs: count(r.get(1)?),
+                    })
+                })?
+                .collect::<duckdb::Result<_>>()?;
+            let (running, retrying): (i64, i64) = c.query_row(
+                "SELECT count(*) FILTER (WHERE claimed_until > $1),
+                        count(*) FILTER (WHERE claimed_until <= $1 AND not_before > $1)
+                 FROM jobs",
+                params![at],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(QueueStatus {
+                total: priorities.iter().map(|p| p.jobs).sum(),
+                priorities,
+                running: count(running),
+                retrying: count(retrying),
+            })
+        })
+    }
+
+    /// The archive kinds stored for each Maven product: one unversioned component key
+    /// (`maven:<g>:<a>::<classifier>:<type>`) per product and classifier/type, in order, at most
+    /// `limit` (all with `None`).
+    pub fn maven_archive_kinds(&self, limit: Option<usize>) -> Result<Vec<String>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT DISTINCT concat_ws(':', s[1], s[2], s[3], '', s[5], s[6]) AS k FROM (
+                     SELECT string_split(key, ':') AS s FROM components WHERE key LIKE 'maven:%'
+                 ) WHERE len(s) = 6 ORDER BY k LIMIT $1",
+            )?
+            .query_map(params![limit.map_or(i64::MAX, sql_limit)], |r| r.get(0))?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// The component keys of every stored Maven archive, in order.
+    pub fn maven_component_keys(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            Ok(
+                c.prepare_cached("SELECT key FROM components WHERE key LIKE 'maven:%' ORDER BY key")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<duckdb::Result<_>>()?,
+            )
+        })
+    }
+
+    /// A value from `meta`.
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.with(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta WHERE key = $1", params![key], |r| r.get(0))
+                    .optional()?,
+            )
+        })
+    }
+
+    /// Set a value in `meta`.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Where an SBOM's content is: its digest in [`Store::blobs`], and its media type. The content
     /// itself is never read through the database; stream it with
     /// [`BlobStore::open_verified`](crate::blobs::BlobStore::open_verified).
@@ -746,5 +1017,138 @@ mod tests {
         assert!(store.missing_since("x", 40).unwrap());
         assert!(!store.missing_since("x", 60).unwrap());
         store.healthy().unwrap();
+    }
+
+    fn job(purl: &str) -> NewJob {
+        NewJob::for_coords(crate::purl::MavenCoordinates::parse(purl).unwrap())
+    }
+
+    fn claim_keys(store: &Store, at: Seconds) -> Vec<String> {
+        std::iter::from_fn(|| store.claim(at, jobs::LEASE).unwrap().map(|j| j.key)).collect()
+    }
+
+    #[test]
+    fn jobs_are_claimed_by_priority_then_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
+        let refresh = job("pkg:maven/g/refresh@1");
+        let backfill = [job("pkg:maven/g/b1@1"), job("pkg:maven/g/b2@1")];
+        store
+            .enqueue(std::slice::from_ref(&refresh), jobs::PRIORITY_REFRESH, None)
+            .unwrap();
+        store.enqueue(&backfill, jobs::PRIORITY_BACKFILL, None).unwrap();
+        let lookup = job("pkg:maven/g/lookup@1");
+        assert_eq!(store.enqueue_lookup(&lookup, 10, 0).unwrap(), Enqueued::Queued);
+        // Queued again at a lower priority: no change, and no duplicate.
+        assert_eq!(
+            store
+                .enqueue(std::slice::from_ref(&lookup), jobs::PRIORITY_REFRESH, None)
+                .unwrap(),
+            1
+        );
+
+        let status = store.queue_status(now()).unwrap();
+        assert_eq!(status.total, 4);
+        assert_eq!(
+            status
+                .priorities
+                .iter()
+                .map(|p| (p.priority, p.jobs))
+                .collect::<Vec<_>>(),
+            [(0, 1), (5, 2), (9, 1)]
+        );
+
+        let first = store.claim(now(), jobs::LEASE).unwrap().unwrap();
+        assert_eq!(first.key, lookup.key);
+        assert_eq!(first.attempts, 1);
+        assert_eq!(store.queue_status(now()).unwrap().running, 1);
+        // A leased job is not claimed again.
+        assert_eq!(
+            claim_keys(&store, now()),
+            [backfill[0].key.clone(), backfill[1].key.clone(), refresh.key.clone()]
+        );
+        store.complete_job(&lookup.key).unwrap();
+        assert_eq!(store.queue_status(now()).unwrap().total, 3);
+
+        // Every lease released (a restart): the jobs are claimable again, in the same order.
+        assert_eq!(store.release_leases().unwrap(), 3);
+        assert_eq!(
+            claim_keys(&store, now()),
+            [backfill[0].key.clone(), backfill[1].key.clone(), refresh.key.clone()]
+        );
+    }
+
+    #[test]
+    fn failed_jobs_back_off_and_are_dropped_after_the_last_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
+        let j = job("pkg:maven/g/a@1");
+        store
+            .enqueue(std::slice::from_ref(&j), jobs::PRIORITY_REFRESH, None)
+            .unwrap();
+        let t = 1_000_000;
+        let claimed = store.claim(t, jobs::LEASE).unwrap().unwrap();
+        assert!(store.retry_job(&claimed, "HTTP 503", t).unwrap());
+        assert_eq!(store.queue_status(t).unwrap().retrying, 1);
+        assert!(
+            store.claim(t + 29, jobs::LEASE).unwrap().is_none(),
+            "not before the backoff"
+        );
+
+        // A lookup raises its priority, which drops the delay.
+        assert_eq!(store.enqueue_lookup(&j, 10, 0).unwrap(), Enqueued::Queued);
+        let mut claimed = store.claim(t + 1, jobs::LEASE).unwrap().unwrap();
+        assert_eq!((claimed.priority, claimed.attempts), (0, 2));
+        while store.retry_job(&claimed, "HTTP 503", t).unwrap() {
+            claimed = store.claim(t + 10_000, jobs::LEASE).unwrap().unwrap();
+        }
+        assert_eq!(claimed.attempts, jobs::MAX_ATTEMPTS);
+        assert_eq!(store.queue_status(t).unwrap().total, 0);
+    }
+
+    #[test]
+    fn lookups_skip_known_archives_and_shed_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(dir.path()).unwrap();
+        let (c, contents) = component("maven:g:app:1.0::jar", "app-1.0.jar", "1.0", 0);
+        store
+            .save_component("pkg:maven/g/app", "g:app", &c, stage(&store, &contents))
+            .unwrap();
+        assert_eq!(
+            store.enqueue_lookup(&job("pkg:maven/g/app@1.0"), 1, 0).unwrap(),
+            Enqueued::Stored
+        );
+        store.mark_missing("maven:g:gone:1::jar", 100).unwrap();
+        assert_eq!(
+            store.enqueue_lookup(&job("pkg:maven/g/gone@1"), 1, 50).unwrap(),
+            Enqueued::Missing
+        );
+        assert_eq!(
+            store.enqueue_lookup(&job("pkg:maven/g/gone@1"), 1, 150).unwrap(),
+            Enqueued::Queued
+        );
+        assert_eq!(
+            store.enqueue_lookup(&job("pkg:maven/g/other@1"), 1, 0).unwrap(),
+            Enqueued::Overloaded
+        );
+        // The one already queued is still joined.
+        assert_eq!(
+            store.enqueue_lookup(&job("pkg:maven/g/gone@1"), 1, 150).unwrap(),
+            Enqueued::Queued
+        );
+        // Bulk queueing skips what is stored or missing.
+        let bulk = [
+            job("pkg:maven/g/app@1.0"),
+            job("pkg:maven/g/new@1"),
+            job("pkg:maven/g/app"),
+        ];
+        assert_eq!(store.enqueue(&bulk, jobs::PRIORITY_BACKFILL, Some(0)).unwrap(), 2);
+
+        assert_eq!(store.maven_archive_kinds(None).unwrap(), ["maven:g:app:::jar"]);
+        assert_eq!(store.maven_component_keys().unwrap(), ["maven:g:app:1.0::jar"]);
+        assert_eq!(store.meta("x").unwrap(), None);
+        store.set_meta("x", "1").unwrap();
+        store.set_meta("x", "2").unwrap();
+        assert_eq!(store.meta("x").unwrap().as_deref(), Some("2"));
     }
 }

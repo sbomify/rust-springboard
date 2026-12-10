@@ -33,6 +33,31 @@ enum Command {
     },
     /// Poll every actuator target once and exit.
     Poll,
+    /// Inspect or add to the work queue of the running server, through its admin API
+    /// (SPRINGBOARD_ADMIN_BIND).
+    #[command(subcommand)]
+    Queue(QueueCommand),
+}
+
+#[derive(Subcommand)]
+enum QueueCommand {
+    /// Print the queue depth per priority.
+    Status,
+    /// Queue a check of every known product for new versions now.
+    Refresh {
+        /// Also resolve every stored archive again.
+        #[arg(long)]
+        existing: bool,
+        /// Check at most this many products.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Queue the Maven PURLs in a file, one per line, at backfill priority. A versioned PURL queues
+    /// that archive; an unversioned one, every version the repository lists. `-` reads stdin.
+    Backfill {
+        /// File of PURLs; blank lines and `#` comments are ignored.
+        file: std::path::PathBuf,
+    },
 }
 
 fn build(settings: &Settings) -> Result<Resolver, String> {
@@ -52,6 +77,9 @@ fn build(settings: &Settings) -> Result<Resolver, String> {
 }
 
 async fn run(command: Command, settings: Settings) -> Result<(), String> {
+    if let Command::Queue(queue) = command {
+        return queue_command(queue, &settings).await;
+    }
     let resolver = build(&settings)?;
     let targets = match &settings.actuator_targets {
         Some(path) => config::load_targets(path).map_err(|e| e.to_string())?,
@@ -59,6 +87,24 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
     };
     match command {
         Command::Serve => {
+            resolver.spawn_worker().await.map_err(|e| e.to_string())?;
+            if settings.refresh_interval.is_zero() {
+                tracing::info!("scheduled refresh is off");
+            } else {
+                tokio::spawn(resolver.clone().refresh_forever(settings.refresh_interval));
+            }
+            if let Some(addr) = settings.admin_bind {
+                let admin = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("bind admin API {addr}: {e}"))?;
+                tracing::info!(%addr, "serving the admin API");
+                let router = rusty_springboard::admin::router(resolver.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = rusty_springboard::admin::serve(admin, router).await {
+                        tracing::error!(error = %e, "admin API stopped");
+                    }
+                });
+            }
             if !targets.is_empty() {
                 tracing::info!(targets = targets.len(), "polling actuator targets");
                 tokio::spawn(
@@ -81,6 +127,7 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
         }
         Command::Lookup { purl } => {
             let coords = MavenCoordinates::parse(&purl).map_err(|e| e.to_string())?;
+            resolver.spawn_worker().await.map_err(|e| e.to_string())?;
             let release = resolver
                 .release(&coords)
                 .await
@@ -103,6 +150,80 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
             } else {
                 Err(format!("{failed} target(s) failed"))
             }
+        }
+        Command::Queue(_) => unreachable!("handled above"),
+    }
+}
+
+/// Run a queue command against the running server's admin API.
+async fn queue_command(command: QueueCommand, settings: &Settings) -> Result<(), String> {
+    let addr = settings
+        .admin_bind
+        .ok_or("the admin API is off (SPRINGBOARD_ADMIN_BIND is empty)")?;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let unreachable = |e: reqwest::Error| format!("{base}: {e} (is the server running?)");
+    let request = match command {
+        QueueCommand::Status => client.get(format!("{base}/queue")),
+        QueueCommand::Refresh { existing, limit } => {
+            let limit = limit.map(|n| format!("&limit={n}")).unwrap_or_default();
+            client.post(format!("{base}/queue/refresh?existing={existing}{limit}"))
+        }
+        QueueCommand::Backfill { file } => {
+            let body = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin()).map_err(|e| format!("stdin: {e}"))?
+            } else {
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?
+            };
+            if body.len() > rusty_springboard::admin::MAX_BACKFILL_BYTES {
+                return Err(format!(
+                    "the list is over {} bytes; split it",
+                    rusty_springboard::admin::MAX_BACKFILL_BYTES
+                ));
+            }
+            client.post(format!("{base}/queue/backfill")).body(body)
+        }
+    };
+    let resp = request.send().await.map_err(unreachable)?;
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(unreachable)?;
+    if !status.is_success() {
+        return Err(format!("{base}: HTTP {status}: {}", String::from_utf8_lossy(&bytes)));
+    }
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{base}: {e}"))?;
+    print_queue_answer(&body);
+    Ok(())
+}
+
+fn print_queue_answer(body: &serde_json::Value) {
+    if let Some(priorities) = body.get("priorities").and_then(|p| p.as_array()) {
+        for p in priorities {
+            println!("priority {}: {}", p["priority"], p["jobs"]);
+        }
+        println!(
+            "total {}, running {}, waiting to retry {}",
+            body["total"], body["running"], body["retrying"]
+        );
+    } else if body.get("products").is_some() {
+        println!(
+            "queued {} product checks and {} archive re-resolves",
+            body["products"], body["archives"]
+        );
+    } else {
+        println!(
+            "queued {}, skipped {} (stored or missing), invalid {}",
+            body["queued"], body["skipped"], body["invalid_count"]
+        );
+        for line in body["invalid"].as_array().into_iter().flatten() {
+            println!(
+                "  line {}: {}",
+                line["line"],
+                line["error"].as_str().unwrap_or_default()
+            );
         }
     }
 }

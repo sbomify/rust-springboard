@@ -1,27 +1,32 @@
-//! On-demand resolution, bounded so traffic can't turn into unbounded upstream work.
+//! On-demand resolution, the work queue's runner, and the scheduled refresh. Everything runs in the
+//! server process: DuckDB allows one writing process.
 //!
 //! - A lookup of a stored release never goes upstream.
-//! - A lookup of an unknown archive starts one resolution per archive (concurrent lookups of the same
-//!   archive share it), waits at most `resolve_wait`, then answers [`LookupError::Pending`]; the
-//!   resolution carries on and stores its result for the next lookup.
-//! - At most `worker_concurrency` resolutions talk to upstream at once; the rest queue.
-//! - Past `max_pending_lookups` resolutions in flight, new lookups get [`LookupError::Overloaded`].
+//! - A lookup of an unknown archive queues it at interactive priority (concurrent lookups of the same
+//!   archive share one job), waits at most `resolve_wait`, then answers [`LookupError::Pending`]; the
+//!   job carries on and stores its result for the next lookup.
+//! - Past `max_pending_lookups` interactive jobs queued, new lookups get [`LookupError::Overloaded`].
+//! - At most `worker_concurrency` jobs and actuator polls talk to upstream at once.
 //! - An archive the repository doesn't have is remembered for `missing_retry`.
+//! - Every `refresh_interval`, each known product's `maven-metadata.xml` is read and the versions not
+//!   stored yet are queued at [`PRIORITY_REFRESH`](crate::jobs::PRIORITY_REFRESH).
+//!
+//! The queue is in DuckDB (see [`crate::jobs`]), so a restart resumes the work in flight.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Shared};
-use tokio::sync::Semaphore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::config::{ActuatorTarget, Settings};
 use crate::ingest::{self, IngestError, Resolved};
+use crate::jobs::{self, Job, JobKind, NewJob};
 use crate::maven::MavenRepository;
 use crate::models::{ReleaseRecord, Source};
 use crate::purl::MavenCoordinates;
-use crate::store::{Store, StoreError, now};
+use crate::store::{Enqueued, Store, StoreError, now};
 
 /// Why a lookup has no answer yet.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +45,7 @@ pub enum LookupError {
     Store(#[from] StoreError),
 }
 
+/// How a job ended, as its waiters see it.
 #[derive(Debug, Clone)]
 enum Outcome {
     Stored,
@@ -47,33 +53,52 @@ enum Outcome {
     Failed(String),
 }
 
-type Flight = Shared<BoxFuture<'static, Outcome>>;
+/// How often the runner looks for due jobs when nothing woke it (jobs waiting out a retry delay).
+const IDLE_POLL: Duration = Duration::from_secs(1);
+/// How often the scheduler checks whether a refresh is due.
+const REFRESH_CHECK: Duration = Duration::from_secs(600);
+/// `meta` key of the last scheduled refresh (Unix seconds).
+const LAST_REFRESH: &str = "last_refresh";
+
+/// What a refresh queued.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshCounts {
+    /// Version checks queued: one per product and archive kind (classifier, type).
+    pub products: u64,
+    /// Stored archives queued to be resolved again.
+    pub archives: u64,
+}
 
 struct Inner {
     store: Store,
     maven: Option<MavenRepository>,
     client: reqwest::Client,
-    permits: Semaphore,
-    inflight: Mutex<HashMap<String, Flight>>,
+    permits: Arc<Semaphore>,
+    /// Lookups waiting for a job, by job key.
+    waiters: Mutex<HashMap<String, watch::Sender<Option<Outcome>>>>,
+    /// Wakes the runner when a job is queued.
+    wake: Notify,
     resolve_wait: Duration,
     max_pending: usize,
     missing_retry: Duration,
 }
 
-/// Resolves releases on demand and polls actuator targets. Cheap to clone.
+/// Resolves releases on demand, runs the work queue, and polls actuator targets. Cheap to clone.
 #[derive(Clone)]
 pub struct Resolver(Arc<Inner>);
 
 impl Resolver {
     /// A resolver over `store`, reading Maven archives with `maven` (if set) and actuators with `client`.
+    /// Nothing runs until [`Resolver::spawn_worker`].
     #[must_use]
     pub fn new(store: Store, maven: Option<MavenRepository>, client: reqwest::Client, settings: &Settings) -> Self {
         Self(Arc::new(Inner {
             store,
             maven,
             client,
-            permits: Semaphore::new(settings.worker_concurrency),
-            inflight: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(settings.worker_concurrency)),
+            waiters: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
             resolve_wait: settings.resolve_wait,
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
@@ -84,6 +109,10 @@ impl Resolver {
     #[must_use]
     pub fn store(&self) -> &Store {
         &self.0.store
+    }
+
+    fn missing_since(&self) -> i64 {
+        now() - i64::try_from(self.0.missing_retry.as_secs()).unwrap_or(i64::MAX)
     }
 
     /// The release a versioned Maven PURL names, resolving it from the repository if it isn't stored.
@@ -98,7 +127,7 @@ impl Resolver {
         let key = coords.component_key();
         let product_purl = coords.product_purl();
         let store = self.0.store.clone();
-        let since = now() - i64::try_from(self.0.missing_retry.as_secs()).unwrap_or(i64::MAX);
+        let since = self.missing_since();
         let main = coords.is_main_archive();
         let (k, p, v) = (key.clone(), product_purl.clone(), version.clone());
         let (stored, missing) = store
@@ -122,81 +151,295 @@ impl Resolver {
             return Ok(None);
         }
 
-        let flight = self.join(key.clone(), coords.clone())?;
-        let Ok(outcome) = tokio::time::timeout(self.0.resolve_wait, flight).await else {
-            return Err(LookupError::Pending);
+        // Subscribe before queueing, so the job can't finish unseen in between.
+        let mut rx = self.subscribe(&key);
+        let job = NewJob::archive(coords.clone());
+        let max_pending = self.0.max_pending;
+        let enqueued = store.call(move |s| s.enqueue_lookup(&job, max_pending, since)).await;
+        let enqueued = match enqueued {
+            Ok(Enqueued::Queued) => {
+                self.0.wake.notify_one();
+                None
+            }
+            Ok(other) => Some(Ok(other)),
+            Err(e) => Some(Err(e)),
         };
+        if let Some(early) = enqueued {
+            self.unsubscribe(&key, rx);
+            return match early? {
+                Enqueued::Overloaded => Err(LookupError::Overloaded),
+                Enqueued::Missing => Ok(None),
+                // Stored meanwhile.
+                Enqueued::Stored | Enqueued::Queued => Ok(store.call(move |s| s.release_of_component(&key)).await?),
+            };
+        }
+
+        // Timed out, or the job's waiters were dropped without an answer: `None`. The borrow of the
+        // channel ends here, before the next await.
+        let outcome = tokio::time::timeout(self.0.resolve_wait, rx.wait_for(Option::is_some))
+            .await
+            .ok()
+            .and_then(|r| r.ok().and_then(|o| o.clone()));
         match outcome {
-            Outcome::Stored => Ok(store.call(move |s| s.release_of_component(&key)).await?),
-            Outcome::Missing => Ok(None),
-            Outcome::Failed(reason) => Err(LookupError::Upstream(reason)),
+            None => Err(LookupError::Pending),
+            Some(Outcome::Stored) => Ok(store.call(move |s| s.release_of_component(&key)).await?),
+            Some(Outcome::Missing) => Ok(None),
+            Some(Outcome::Failed(reason)) => Err(LookupError::Upstream(reason)),
         }
     }
 
-    /// The resolution of `key` in flight, started if there is none.
-    fn join(&self, key: String, coords: MavenCoordinates) -> Result<Flight, LookupError> {
-        let mut inflight = self
+    fn subscribe(&self, key: &str) -> watch::Receiver<Option<Outcome>> {
+        let mut waiters = self.0.waiters.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters
+            .entry(key.to_owned())
+            .or_insert_with(|| watch::channel(None).0)
+            .subscribe()
+    }
+
+    /// Drop `rx`, and the waiters of `key` if nobody else waits.
+    fn unsubscribe(&self, key: &str, rx: watch::Receiver<Option<Outcome>>) {
+        drop(rx);
+        let mut waiters = self.0.waiters.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiters.get(key).is_some_and(|tx| tx.receiver_count() == 0) {
+            waiters.remove(key);
+        }
+    }
+
+    /// Tell the lookups waiting for `key` how its job ended.
+    fn notify(&self, key: &str, outcome: Outcome) {
+        let tx = self
             .0
-            .inflight
+            .waiters
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(flight) = inflight.get(&key) {
-            return Ok(flight.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        if let Some(tx) = tx {
+            // No receivers left is fine: every waiter gave up.
+            let _ = tx.send(Some(outcome));
         }
-        if inflight.len() >= self.0.max_pending {
-            return Err(LookupError::Overloaded);
-        }
-        let this = self.clone();
-        let task_key = key.clone();
-        // Spawned, so it finishes and stores its result even if every waiter gives up.
-        let handle = tokio::spawn(async move {
-            let outcome = this.resolve_maven(&coords).await;
-            this.0
-                .inflight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&task_key);
-            outcome
-        });
-        let flight = handle
-            .map(|joined| joined.unwrap_or_else(|e| Outcome::Failed(format!("resolution task failed: {e}"))))
-            .boxed()
-            .shared();
-        inflight.insert(key, flight.clone());
-        Ok(flight)
     }
 
-    async fn resolve_maven(&self, coords: &MavenCoordinates) -> Outcome {
-        let Some(repo) = &self.0.maven else {
-            return Outcome::Missing;
+    // --- the queue runner ---
+
+    /// Release the leases a previous process left, then run queued jobs, at most `worker_concurrency`
+    /// at a time (shared with actuator polls), until the runtime shuts down.
+    pub async fn spawn_worker(&self) -> Result<tokio::task::JoinHandle<()>, StoreError> {
+        let resumed = self.0.store.call(Store::release_leases).await?;
+        if resumed > 0 {
+            tracing::info!(
+                jobs = resumed,
+                "resuming jobs that were running when the server stopped"
+            );
+        }
+        Ok(tokio::spawn(self.clone().run_queue()))
+    }
+
+    async fn run_queue(self) {
+        loop {
+            let Ok(permit) = self.0.permits.clone().acquire_owned().await else {
+                return;
+            };
+            match self.0.store.call(|s| s.claim(now(), jobs::LEASE)).await {
+                Ok(Some(job)) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        this.run_job(job).await;
+                        drop(permit);
+                    });
+                }
+                Ok(None) => {
+                    drop(permit);
+                    tokio::select! {
+                        () = self.0.wake.notified() => {}
+                        () = tokio::time::sleep(IDLE_POLL) => {}
+                    }
+                }
+                Err(e) => {
+                    drop(permit);
+                    tracing::warn!(error = %e, "claiming a job failed");
+                    tokio::time::sleep(IDLE_POLL).await;
+                }
+            }
+        }
+    }
+
+    async fn run_job(&self, job: Job) {
+        let result = match tokio::time::timeout(jobs::JOB_TIMEOUT, self.execute(&job)).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("timed out after {} s", jobs::JOB_TIMEOUT.as_secs())),
         };
-        let Ok(_permit) = self.0.permits.acquire().await else {
-            return Outcome::Failed("shutting down".to_owned());
+        let key = job.key.clone();
+        match result {
+            Ok(outcome) => {
+                if let Err(e) = self.0.store.call(move |s| s.complete_job(&key)).await {
+                    // It runs again once the server restarts, which is safe.
+                    tracing::warn!(job = %job.key, error = %e, "recording a finished job failed");
+                }
+                self.notify(&job.key, outcome);
+            }
+            Err(reason) => {
+                let (j, r) = (job.clone(), reason.clone());
+                let kept = self.0.store.call(move |s| s.retry_job(&j, &r, now())).await;
+                match kept {
+                    Ok(true) => {
+                        tracing::warn!(job = %job.key, attempt = job.attempts, error = %reason, "job failed; will retry");
+                    }
+                    Ok(false) => {
+                        tracing::error!(job = %job.key, attempt = job.attempts, error = %reason, "job failed; giving up");
+                    }
+                    Err(e) => tracing::warn!(job = %job.key, error = %e, "recording a failed job failed"),
+                }
+                self.notify(&job.key, Outcome::Failed(reason));
+            }
+        }
+    }
+
+    /// Run one job. `Err` is worth retrying.
+    async fn execute(&self, job: &Job) -> Result<Outcome, String> {
+        match job.kind {
+            JobKind::Archive => self.resolve_maven(&job.coords).await,
+            JobKind::Versions => self.queue_new_versions(&job.coords, job.priority).await,
+        }
+    }
+
+    async fn resolve_maven(&self, coords: &MavenCoordinates) -> Result<Outcome, String> {
+        let Some(repo) = &self.0.maven else {
+            return Ok(Outcome::Missing);
         };
         let started = std::time::Instant::now();
         match ingest::maven(repo, coords, self.0.store.blobs()).await {
             Ok(Some(resolved)) => {
                 let sboms = resolved.component.sboms.len();
-                match self.save(resolved).await {
-                    Ok(()) => {
-                        tracing::info!(archive = %coords, sboms, elapsed_ms = started.elapsed().as_millis(), "archive indexed");
-                        Outcome::Stored
-                    }
-                    Err(e) => Outcome::Failed(e.to_string()),
-                }
+                self.save(resolved).await.map_err(|e| e.to_string())?;
+                tracing::info!(archive = %coords, sboms, elapsed_ms = started.elapsed().as_millis(), "archive indexed");
+                Ok(Outcome::Stored)
             }
             Ok(None) => {
                 let key = coords.component_key();
-                match self.0.store.call(move |s| s.mark_missing(&key, now())).await {
-                    Ok(()) => Outcome::Missing,
-                    Err(e) => Outcome::Failed(e.to_string()),
-                }
+                self.0
+                    .store
+                    .call(move |s| s.mark_missing(&key, now()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Outcome::Missing)
             }
-            Err(e) => {
-                tracing::warn!(archive = %coords, error = %e, "resolution failed");
-                Outcome::Failed(e.to_string())
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Queue, at `priority`, every version of `coords` the repository lists that isn't stored or known
+    /// to be missing.
+    async fn queue_new_versions(&self, coords: &MavenCoordinates, priority: i64) -> Result<Outcome, String> {
+        let Some(repo) = &self.0.maven else {
+            return Ok(Outcome::Missing);
+        };
+        let Some(versions) = repo.versions(coords).await.map_err(|e| e.to_string())? else {
+            return Ok(Outcome::Missing);
+        };
+        let new: Vec<NewJob> = versions
+            .iter()
+            .filter_map(|v| coords.with_version(v).ok())
+            .map(NewJob::archive)
+            .collect();
+        let since = self.missing_since();
+        let queued = self
+            .0
+            .store
+            .call(move |s| s.enqueue(&new, priority, Some(since)))
+            .await
+            .map_err(|e| e.to_string())?;
+        if queued > 0 {
+            tracing::info!(archive = %coords, listed = versions.len(), queued, "queued new versions");
+            self.0.wake.notify_one();
+        }
+        Ok(Outcome::Stored)
+    }
+
+    // --- refresh and backfill ---
+
+    /// Queue a version check of every known Maven product (each archive kind it has: classifier and
+    /// type), at most `limit`; with `existing`, also queue every stored archive of those products to
+    /// be resolved again. All at [`PRIORITY_REFRESH`](jobs::PRIORITY_REFRESH).
+    pub async fn enqueue_refresh(&self, existing: bool, limit: Option<usize>) -> Result<RefreshCounts, StoreError> {
+        let counts = self
+            .0
+            .store
+            .call(move |s| {
+                let kinds: Vec<MavenCoordinates> = s
+                    .maven_archive_kinds(limit)?
+                    .iter()
+                    .filter_map(|k| MavenCoordinates::from_component_key(k))
+                    .collect();
+                let checks: Vec<NewJob> = kinds.iter().map(NewJob::versions).collect();
+                let products = s.enqueue(&checks, jobs::PRIORITY_REFRESH, None)?;
+                let mut archives = 0;
+                if existing {
+                    let wanted: HashSet<String> = kinds.iter().map(MavenCoordinates::component_key).collect();
+                    let stored: Vec<NewJob> = s
+                        .maven_component_keys()?
+                        .iter()
+                        .filter_map(|k| MavenCoordinates::from_component_key(k))
+                        .filter(|c| wanted.contains(&c.unversioned().component_key()))
+                        .map(NewJob::archive)
+                        .collect();
+                    archives = s.enqueue(&stored, jobs::PRIORITY_REFRESH, None)?;
+                }
+                Ok(RefreshCounts { products, archives })
+            })
+            .await?;
+        self.0.wake.notify_one();
+        Ok(counts)
+    }
+
+    /// Queue `jobs` at [`PRIORITY_BACKFILL`](jobs::PRIORITY_BACKFILL), skipping archives that are
+    /// stored or known to be missing. Returns how many were queued.
+    pub async fn backfill(&self, jobs: Vec<NewJob>) -> Result<u64, StoreError> {
+        let since = self.missing_since();
+        let queued = self
+            .0
+            .store
+            .call(move |s| s.enqueue(&jobs, jobs::PRIORITY_BACKFILL, Some(since)))
+            .await?;
+        self.0.wake.notify_one();
+        Ok(queued)
+    }
+
+    /// Run the scheduled refresh every `interval`, forever. The first start only starts the clock; the
+    /// time of the last refresh is kept in the database, so restarts don't reset it.
+    pub async fn refresh_forever(self, interval: Duration) {
+        let mut ticker = tokio::time::interval(REFRESH_CHECK.min(interval));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = self.refresh_if_due(interval).await {
+                tracing::warn!(error = %e, "scheduling the refresh failed");
             }
         }
+    }
+
+    /// Queue the scheduled refresh if `interval` has passed since the last one. Returns what it queued,
+    /// or `None` if it wasn't due.
+    pub async fn refresh_if_due(&self, interval: Duration) -> Result<Option<RefreshCounts>, StoreError> {
+        let interval = i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
+        let due = self
+            .0
+            .store
+            .call(move |s| {
+                let at = now();
+                let last = s.meta(LAST_REFRESH)?.and_then(|v| v.parse::<i64>().ok());
+                let due = last.is_some_and(|last| at.saturating_sub(last) >= interval);
+                if last.is_none() || due {
+                    s.set_meta(LAST_REFRESH, &at.to_string())?;
+                }
+                Ok(due)
+            })
+            .await?;
+        if !due {
+            return Ok(None);
+        }
+        let counts = self.enqueue_refresh(false, None).await?;
+        tracing::info!(products = counts.products, "scheduled refresh queued");
+        Ok(Some(counts))
     }
 
     async fn save(&self, resolved: Resolved) -> Result<(), StoreError> {
