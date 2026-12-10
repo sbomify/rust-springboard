@@ -7,6 +7,7 @@
 //! | `GET /queue` | Queue depth by priority, running and retrying jobs | `pypi-tea-refresh --status` |
 //! | `POST /queue/refresh?existing=true&limit=N` | Queue a version check of every known product | `pypi-tea-refresh [--existing] [--limit N]` |
 //! | `POST /queue/backfill` | Queue the Maven PURLs in the body, one per line | `pypi-tea-refresh --import-redis` |
+//! | `GET /sboms/invalid?limit=N` | Stored SBOMs that fail their schema, with the first error | `/stats/invalid-sboms` |
 //!
 //! It has no authentication: [`Settings::admin_bind`](crate::config::Settings::admin_bind) must be a
 //! loopback address, and the TEA listener never serves these routes.
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::jobs::{self, InvalidLine, QueueStatus};
 use crate::resolver::{RefreshCounts, Resolver};
-use crate::store::now;
+use crate::store::{InvalidSbom, now};
 
 /// Largest backfill list accepted, in bytes: about a million PURLs.
 pub const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
@@ -54,6 +55,7 @@ pub fn router(resolver: Resolver) -> Router {
         .route("/queue", get(status))
         .route("/queue/refresh", post(refresh))
         .route("/queue/backfill", post(backfill))
+        .route("/sboms/invalid", get(invalid_sboms))
         .layer(DefaultBodyLimit::max(MAX_BACKFILL_BYTES))
         .with_state(resolver)
 }
@@ -101,6 +103,26 @@ async fn backfill(State(resolver): State<Resolver>, body: String) -> Result<Json
         invalid_count,
         invalid,
     }))
+}
+
+/// Options of `GET /sboms/invalid`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct InvalidParams {
+    /// Most SBOMs listed (default 1000).
+    pub limit: Option<usize>,
+}
+
+async fn invalid_sboms(
+    State(resolver): State<Resolver>,
+    Query(params): Query<InvalidParams>,
+) -> Result<Json<Vec<InvalidSbom>>, Response> {
+    let limit = params.limit.unwrap_or(1000).min(100_000);
+    resolver
+        .store()
+        .call(move |s| s.invalid_sboms(limit))
+        .await
+        .map(Json)
+        .map_err(internal)
 }
 
 /// Serve the admin API on `listener` until the process stops.

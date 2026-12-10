@@ -76,6 +76,21 @@ SBOM documents are never stored in the database and never held in memory: an SBO
 
 Back up the database and the directory together. Both must be on persistent storage.
 
+### Schema validation
+
+Every stored SBOM is checked against the official schema of its format: CycloneDX JSON 1.4, 1.5 and 1.6, and SPDX JSON 2.2 and 2.3. The schemas are vendored under [`schemas/`](schemas/) with their licences. Other formats (CycloneDX XML, SPDX tag-value, RDF and SPDX 3) are stored unchecked. An invalid SBOM is still stored and served, since it may well be useful. The result is recorded with it, and shown:
+
+- **in TEA**, in the artifact format's `description`, for example `Conforms to the CycloneDX 1.6 JSON schema` or `Does not conform to the CycloneDX 1.6 JSON schema: /components/3/type: "widget" is not one of the allowed values`
+- **on the admin API**, at `GET /sboms/invalid`, which lists every invalid SBOM with its first error
+
+General JSON Schema validators load the whole document. An SBOM is untrusted input of any size, so validation is one more streaming pass over the stored file instead, checking each value against every schema branch that applies to it as it goes. Most keywords are checked this way, including `allOf` / `anyOf` / `oneOf`, `pattern`, `required` and `additionalProperties`, as well as `date-time` and `uri` formats and the SPDX licence list. Three things are not checked:
+
+- `uniqueItems`
+- the `iri-reference` and `idn-email` formats
+- rules that no schema keyword expresses, such as unique `bom-ref`s
+
+No single string or number may be longer than 1 MiB, so one value can't make the parser buffer much either. The test suite runs the specifications' own test documents: all 110 valid CycloneDX documents and both SPDX examples pass, and 65 of the 66 invalid CycloneDX documents are rejected. The one that isn't has duplicate `bom-ref`s.
+
 ### Configuration
 
 All settings are environment variables with the `SPRINGBOARD_` prefix:

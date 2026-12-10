@@ -10,6 +10,8 @@ use std::fmt;
 use std::io::Read;
 
 use serde::Deserialize;
+
+use crate::validate::Validation;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 /// CycloneDX JSON media type.
@@ -56,6 +58,9 @@ pub struct Inspection {
     pub detected: Detected,
     /// The document's subject, if it names one.
     pub subject: Subject,
+    /// Schema validation. [`inspect`] leaves it [`Validation::NotChecked`]; validating takes a second
+    /// streaming pass ([`crate::jar::inspect_staged`] does both).
+    pub validation: Validation,
 }
 
 /// Longest string kept from a JSON document (a format, version, name or PURL). A longer one makes
@@ -82,6 +87,7 @@ pub fn inspect<R: Read>(prefix: &[u8], full: impl FnOnce() -> Option<R>) -> Opti
     let plain = |detected| Inspection {
         detected,
         subject: Subject::default(),
+        validation: Validation::NotChecked,
     };
     match text.as_bytes().first()? {
         b'{' => {
@@ -248,7 +254,11 @@ fn inspect_json(reader: impl Read) -> Option<Inspection> {
     } else {
         return None;
     };
-    Some(Inspection { detected, subject })
+    Some(Inspection {
+        detected,
+        subject,
+        validation: Validation::NotChecked,
+    })
 }
 
 /// The root element's start tag, after the prolog, comments and doctype.

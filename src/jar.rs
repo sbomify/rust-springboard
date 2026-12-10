@@ -97,11 +97,20 @@ pub struct FoundSbom {
 }
 
 /// Inspect staged content on the blocking pool: format from its prefix, and for JSON one streaming
-/// pass over the staged file. `None` if it is not an SBOM.
+/// pass over the staged file; then validate it against its schema in a second streaming pass (see
+/// [`crate::validate`]). `None` if it is not an SBOM.
 pub async fn inspect_staged(staged: StagedBlob) -> Result<Option<(Inspection, StagedBlob)>, BlobError> {
     tokio::task::spawn_blocking(move || {
-        let inspection = sbom_format::inspect(staged.prefix(), || staged.reader().ok());
-        inspection.map(|i| (i, staged))
+        let mut inspection = sbom_format::inspect(staged.prefix(), || staged.reader().ok())?;
+        let detected = &inspection.detected;
+        inspection.validation = match staged.reader() {
+            Ok(reader) => crate::validate::validate(&detected.format, detected.media_type, reader),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not reread a staged SBOM to validate it");
+                crate::validate::Validation::NotChecked
+            }
+        };
+        Some((inspection, staged))
     })
     .await
     .map_err(|e| BlobError::Task(e.to_string()))

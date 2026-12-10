@@ -41,6 +41,7 @@ pub fn product(purl: &str, name: &str) -> Product {
 pub fn artifact(component: &ComponentRecord, sbom: &SbomRecord) -> Artifact {
     let mut format = ArtifactFormat::new(sbom.media_type.clone());
     format.checksums = checksum(ChecksumAlgorithm::Sha256.as_str(), &sbom.sha256).map(|c| vec![c]);
+    format.description = validation_note(sbom);
     let mut artifact = Artifact::new(
         ArtifactId::from_uuid(sbom.uuid),
         1,
@@ -53,6 +54,20 @@ pub fn artifact(component: &ComponentRecord, sbom: &SbomRecord) -> Artifact {
         artifact.distribution_ids = Some(vec![DistributionId::from_uuid(uuids::distribution(&component.key))]);
     }
     artifact
+}
+
+/// The schema validation of an SBOM, in words, for its artifact format's `description`; `None` when
+/// its format isn't checked.
+#[must_use]
+pub fn validation_note(sbom: &SbomRecord) -> Option<String> {
+    let schema = format!("the {} JSON schema", sbom.format.replace('/', " "));
+    if sbom.valid? {
+        return Some(format!("Conforms to {schema}"));
+    }
+    Some(match &sbom.validation_error {
+        Some(error) => format!("Does not conform to {schema}: {error}"),
+        None => format!("Does not conform to {schema}"),
+    })
 }
 
 /// A component: one archive, or one actuator target at one version.
