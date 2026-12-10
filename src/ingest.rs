@@ -82,6 +82,7 @@ pub async fn maven(
         spring_boot_version: None,
         error: None,
         sboms: Vec::new(),
+        signature: None,
     };
     let mut contents = Vec::new();
     match repo.open(coords, blobs).await? {
@@ -183,6 +184,7 @@ pub async fn actuator(
         spring_boot_version: None,
         error: None,
         sboms: records,
+        signature: None,
     };
     Ok(Resolved {
         product_purl,

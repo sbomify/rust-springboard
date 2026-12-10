@@ -40,6 +40,7 @@ pub mod models;
 pub mod purl;
 pub mod resolver;
 pub mod sbom_format;
+pub mod signatures;
 pub mod store;
 pub mod tea;
 pub mod uuids;

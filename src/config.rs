@@ -66,6 +66,12 @@ pub struct Settings {
     /// Listen address of the admin API (queue status, refresh, backfill); loopback only. `None` (an
     /// empty variable) turns it off.
     pub admin_bind: Option<SocketAddr>,
+    /// Verify the OpenPGP signatures (`.asc`) of stored jars.
+    pub signature_verification: bool,
+    /// Keyserver (VKS API) signing keys are fetched from.
+    pub keyserver_url: Url,
+    /// How often a cached signing key is fetched again, to notice a revocation.
+    pub key_recheck_interval: Duration,
 }
 
 impl Default for Settings {
@@ -87,6 +93,9 @@ impl Default for Settings {
             actuator_poll_interval: Duration::from_secs(900),
             refresh_interval: Duration::from_secs(7 * 86_400),
             admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 8001))),
+            signature_verification: true,
+            keyserver_url: Url::parse("https://keys.openpgp.org/").expect("valid URL"),
+            key_recheck_interval: Duration::from_secs(7 * 86_400),
         }
     }
 }
@@ -141,6 +150,22 @@ impl Settings {
         secs("UPSTREAM_TIMEOUT_SECONDS", &mut s.upstream_timeout)?;
         secs("ACTUATOR_POLL_SECONDS", &mut s.actuator_poll_interval)?;
         secs("REFRESH_INTERVAL_SECONDS", &mut s.refresh_interval)?;
+        secs("KEY_RECHECK_SECONDS", &mut s.key_recheck_interval)?;
+        if let Some((name, v)) = get("SIGNATURE_VERIFICATION") {
+            s.signature_verification = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => return Err(invalid(&name, "must be true or false")),
+            };
+        }
+        if let Some((name, v)) = get("KEYSERVER_URL") {
+            let v = if v.ends_with('/') { v } else { format!("{v}/") };
+            let url = Url::parse(&v).map_err(|e| invalid(&name, e))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(invalid(&name, "must be http or https"));
+            }
+            s.keyserver_url = url;
+        }
         if let Some((name, v)) = get("ADMIN_BIND") {
             s.admin_bind = if v.trim().is_empty() {
                 None
@@ -313,6 +338,19 @@ mod tests {
                 .unwrap()
                 .admin_bind
                 .is_some()
+        );
+        assert!(
+            !from(&[("SPRINGBOARD_SIGNATURE_VERIFICATION", "off")])
+                .unwrap()
+                .signature_verification
+        );
+        assert!(from(&[("SPRINGBOARD_SIGNATURE_VERIFICATION", "maybe")]).is_err());
+        assert_eq!(
+            from(&[("SPRINGBOARD_KEYSERVER_URL", "https://keys.example.com")])
+                .unwrap()
+                .keyserver_url
+                .as_str(),
+            "https://keys.example.com/"
         );
     }
 

@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tracing"] }
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 crc32fast = "1.4"
 flate2 = "1.0"
@@ -24,6 +25,9 @@ jiff = { version = "1.1", default-features = false, features = ["std", "serde"] 
 # published.
 libtea-core = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "3a89ba2147624a970ec4da16bb0eba23999440c4" }
 percent-encoding = "2.3"
+# OpenPGP (rPGP), to verify the .asc signatures Maven Central requires. Pinned below the newest
+# release, which is under 14 days old.
+pgp = { version = "=0.21.1", default-features = false }
 # Already in the tree through duckdb -> arrow; used for JSON Schema `pattern`.
 regex = { version = "1.11", default-features = false, features = ["std", "unicode-perl"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "gzip"] }
@@ -41,6 +45,8 @@ url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.10", features = ["serde", "v5"] }
 
 [dev-dependencies]
+# The rand that pgp 0.21 uses, to generate test keys.
+rand = "0.8"
 libtea-client = { version = "26.12.0", git = "https://github.com/sbomify/libtea-rs", rev = "3a89ba2147624a970ec4da16bb0eba23999440c4" }
 tempfile = "3.13"
 wiremock = "0.6"

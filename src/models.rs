@@ -97,6 +97,9 @@ pub struct ComponentRecord {
     /// SBOMs found in it.
     #[serde(default)]
     pub sboms: Vec<SbomRecord>,
+    /// The archive's OpenPGP signature check (Maven only); `None` until it has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::signatures::SignatureRecord>,
 }
 
 /// One SBOM of a component. Its content is stored separately.

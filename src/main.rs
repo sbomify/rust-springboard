@@ -88,6 +88,9 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
     match command {
         Command::Serve => {
             resolver.spawn_worker().await.map_err(|e| e.to_string())?;
+            if settings.signature_verification {
+                tokio::spawn(resolver.clone().recheck_keys_forever());
+            }
             if settings.refresh_interval.is_zero() {
                 tracing::info!("scheduled refresh is off");
             } else {
