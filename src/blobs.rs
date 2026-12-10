@@ -219,7 +219,36 @@ impl SpillFile {
     }
 }
 
+/// A scratch directory under `.incoming`, deleted with its contents when dropped.
+#[derive(Debug)]
+pub struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    /// The directory's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl BlobStore {
+    /// A new, empty scratch directory (for files a subprocess reads).
+    pub fn scratch_dir(&self) -> Result<ScratchDir, BlobError> {
+        let path = self.root.join(".incoming").join(format!(
+            "{}.{}.dir",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).map_err(io_err(&path))?;
+        Ok(ScratchDir(path))
+    }
+
     /// A new, not yet created, scratch file path.
     #[must_use]
     pub fn spill_file(&self) -> SpillFile {

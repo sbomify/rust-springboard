@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/.well-known/tea", get(well_known))
         .route("/healthz", get(healthz))
         .route("/signature", get(signature))
+        .route("/vulnerabilities", get(vulnerabilities))
         .nest(&format!("/v{TEA_VERSION}"), api.clone())
         .merge(api)
         .with_state(state)
@@ -449,6 +450,40 @@ async fn signature(State(state): State<AppState>, Query(params): Params) -> ApiR
         "version": release.version,
         "components": components,
         "note": "verified means the file was signed by the key with that fingerprint; it does not mean the key belongs to the project",
+    }))
+}
+
+/// Not TEA: what osv-scanner found in the SBOMs of the release a versioned PURL names, per SBOM. An
+/// SBOM not scanned yet says so (`scan: null`) rather than claiming there is nothing.
+async fn vulnerabilities(State(state): State<AppState>, Query(params): Params) -> ApiResult {
+    let purl = params.get("purl").ok_or_else(|| ApiError::invalid("give a purl"))?;
+    let Some((release, components)) = resolve_purl(&state, purl).await? else {
+        return Err(ApiError::unknown());
+    };
+    let digests: Vec<String> = components
+        .iter()
+        .flat_map(|c| c.sboms.iter().map(|s| s.sha256.clone()))
+        .collect();
+    let scans = state.resolver.store().call(move |s| s.osv_scans(&digests)).await?;
+    let sboms: Vec<Value> = components
+        .iter()
+        .flat_map(|c| c.sboms.iter().map(move |s| (c, s)))
+        .map(|(c, s)| {
+            json!({
+                "component": c.name,
+                "artifact": s.uuid,
+                "path": s.path,
+                "sha256": s.sha256,
+                "scan": scans.get(&s.sha256),
+            })
+        })
+        .collect();
+    let scanned = sboms.iter().filter(|s| !s["scan"].is_null()).count();
+    json(&json!({
+        "product": release.product_purl,
+        "version": release.version,
+        "scanned": scanned,
+        "sboms": sboms,
     }))
 }
 

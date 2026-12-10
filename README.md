@@ -112,6 +112,26 @@ Maven Central requires an OpenPGP signature beside every file it publishes (`<fi
 
 Verification uses [rPGP](https://github.com/rpgp/rpgp) (`pgp`, MIT/Apache-2.0), pinned to 0.21.1 because 0.22 is under 14 days old. Through it, `deny.toml` ignores three RustSec advisories, with reasons. Two are timing leaks in private-key arithmetic, and the server only ever verifies with public keys. The third is an AVX-512 bug in curve25519-dalek 4.x that only affects nightly builds. pgp 0.22 moves to fixed versions, so drop the ignores when adopting it.
 
+### Vulnerability scanning
+
+The server scans every stored SBOM for known vulnerabilities with [osv-scanner](https://github.com/google/osv-scanner/releases) v2, which matches every package an SBOM lists against the [OSV](https://osv.dev) database. It needs the `osv-scanner` binary (`SPRINGBOARD_OSV_SCANNER_PATH`) and outbound HTTPS to `api.osv.dev`. Without the binary, scans log that it is unavailable and record nothing. An empty `SPRINGBOARD_OSV_SCANNER_PATH` turns scanning off.
+
+- **By content.** An SBOM is scanned by its SHA-256, so a document shipped in many jars is scanned once, and a re-resolved jar keeps its results. The SBOMs never change but the OSV database does, so each one is scanned again after `SPRINGBOARD_OSV_RESCAN_SECONDS` (a day).
+- **In the server.** DuckDB has one writer, so there's no separate timer process. Every `SPRINGBOARD_OSV_SCAN_INTERVAL_SECONDS`, the server scans whatever is due, in batches of `SPRINGBOARD_OSV_BATCH_SIZE`. A scan can also be started through the admin API: `curl -X POST 'http://127.0.0.1:8001/osv/scan?all=true&limit=100'` returns `202`, or `409` if a scan is already running.
+- **Failures.**
+  - A batch that osv-scanner rejects or times out on is retried one SBOM at a time.
+  - An SBOM it can't read is recorded with the error.
+  - If osv-scanner or the OSV API is unavailable, including three SBOMs in a row timing out on their own, the run stops without recording that batch, and the next run picks up where it stopped.
+- **Never in memory.** Each SBOM is streamed from the blob store, verified, to a scratch file for osv-scanner. The report is read one package at a time.
+- **What's kept.** Each vulnerability group becomes one finding, stored gzip-compressed in `osv_scans`, as in pypi-tea:
+  - the id: the CVE when there is one, otherwise OSV's
+  - its aliases and summary
+  - the CVSS severity and score
+  - the package and version
+  - the version that fixes it: for the installed release line where versions compare, otherwise every fix OSV lists
+
+The findings are served at `GET /vulnerabilities?purl=pkg:maven/<group>/<artifact>@<version>`, a non-TEA endpoint, per SBOM of the release. An SBOM that hasn't been scanned yet has `"scan": null`. It doesn't claim there's nothing to find.
+
 ### Configuration
 
 All settings are environment variables with the `SPRINGBOARD_` prefix:
@@ -136,6 +156,12 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_SIGNATURE_VERIFICATION` | `true` | Verify the OpenPGP signatures (`.asc`) of stored jars and POMs |
 | `SPRINGBOARD_KEYSERVER_URL` | `https://keys.openpgp.org/` | Keyserver (VKS API) signing keys are fetched from |
 | `SPRINGBOARD_KEY_RECHECK_SECONDS` | `604800` | How often a signing key is fetched again, to notice a revocation |
+| `SPRINGBOARD_OSV_SCANNER_PATH` | `osv-scanner` | osv-scanner v2 binary; empty turns vulnerability scanning off |
+| `SPRINGBOARD_OSV_BATCH_SIZE` | `50` | SBOMs per osv-scanner run |
+| `SPRINGBOARD_OSV_TIMEOUT_SECONDS` | `120` | Longest one run over a batch may take |
+| `SPRINGBOARD_OSV_SBOM_TIMEOUT_SECONDS` | `60` | Longest one run over a single SBOM may take, when a failed batch is retried one at a time |
+| `SPRINGBOARD_OSV_RESCAN_SECONDS` | `86400` | How long a scan holds before the SBOM is scanned again |
+| `SPRINGBOARD_OSV_SCAN_INTERVAL_SECONDS` | `3600` | How often the server looks for SBOMs due a scan |
 | `SPRINGBOARD_ADMIN_BIND` | `127.0.0.1:8001` | Listen address of the admin API used by `rusty-springboard queue`; must be loopback; empty turns it off |
 
 Logging follows `RUST_LOG` (default `info`).

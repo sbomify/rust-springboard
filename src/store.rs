@@ -12,6 +12,7 @@
 //! | `jobs` | The work queue (see [`crate::jobs`]): one row per key, with priority, lease and retry state |
 //! | `meta` | Small server state, such as when the last scheduled refresh ran |
 //! | `pgp_keys` | Signing keys fetched from the keyserver, by the issuer they were looked up by (or that it has none) |
+//! | `osv_scans` | The latest osv-scanner result per SBOM, by its SHA-256: when, which scanner, an error, and the findings (gzip JSON) |
 //! | `component_signers` | Which key signed each verified archive, so a revocation reaches it |
 //!
 //! Every list is read in index order with keyset cursors, never `OFFSET`.
@@ -125,6 +126,14 @@ CREATE TABLE IF NOT EXISTS component_signers (
     fingerprint VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS component_signers_by_lookup ON component_signers (lookup);
+CREATE TABLE IF NOT EXISTS osv_scans (
+    sha256 VARCHAR PRIMARY KEY,
+    scanned_at BIGINT NOT NULL,
+    scanner VARCHAR NOT NULL,
+    error VARCHAR,
+    finding_count BIGINT NOT NULL,
+    findings BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL
@@ -909,6 +918,101 @@ impl Store {
             )?
             .query_map(params![lookup], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    // --- vulnerability scans (see crate::osv) ---
+
+    /// Stored SBOMs never scanned, or last scanned before `cutoff`: `(sha256, media type)`, at most
+    /// `limit`, never scanned first.
+    pub fn sboms_due_for_scan(&self, cutoff: Seconds, limit: Option<usize>) -> Result<Vec<(String, String)>> {
+        self.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT s.blob, any_value(s.media_type) FROM sboms s LEFT JOIN osv_scans o ON o.sha256 = s.blob
+                 WHERE o.sha256 IS NULL OR o.scanned_at < $1
+                 GROUP BY s.blob ORDER BY min(coalesce(o.scanned_at, 0)), s.blob LIMIT $2",
+            )?
+            .query_map(params![cutoff, limit.map_or(i64::MAX, sql_limit)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<duckdb::Result<_>>()?)
+        })
+    }
+
+    /// Record scans by `scanner` at `at`, in one transaction.
+    pub fn save_osv_scans(
+        &self,
+        scanner: &str,
+        at: Seconds,
+        results: &[(String, crate::osv::ScanResult)],
+    ) -> Result<()> {
+        use std::io::Write as _;
+        self.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO osv_scans (sha256, scanned_at, scanner, error, finding_count, findings)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (sha256) DO UPDATE SET scanned_at = excluded.scanned_at, scanner = excluded.scanner,
+                         error = excluded.error, finding_count = excluded.finding_count, findings = excluded.findings",
+                )?;
+                for (sha256, result) in results {
+                    let json = serde_json::to_vec(&result.findings).map_err(|e| StoreError::Decode(e.to_string()))?;
+                    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    gz.write_all(&json)
+                        .and_then(|()| gz.try_finish())
+                        .map_err(|e| StoreError::Decode(e.to_string()))?;
+                    let compressed = gz.finish().map_err(|e| StoreError::Decode(e.to_string()))?;
+                    insert.execute(params![
+                        sha256,
+                        at,
+                        scanner,
+                        result.error,
+                        i64::try_from(result.findings.len()).unwrap_or(i64::MAX),
+                        compressed
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Drop the scans of SBOMs no longer stored. Returns how many.
+    pub fn prune_osv_scans(&self) -> Result<usize> {
+        self.with(|c| Ok(c.execute("DELETE FROM osv_scans WHERE sha256 NOT IN (SELECT blob FROM sboms)", [])?))
+    }
+
+    /// The latest scans of these SBOMs, by SHA-256. An SBOM never scanned has no entry.
+    pub fn osv_scans(&self, sha256s: &[String]) -> Result<HashMap<String, crate::osv::StoredScan>> {
+        use std::io::Read as _;
+        self.with(|c| {
+            let mut stmt =
+                c.prepare_cached("SELECT scanned_at, scanner, error, findings FROM osv_scans WHERE sha256 = $1")?;
+            let mut out = HashMap::new();
+            for sha in sha256s {
+                let row: Option<(Seconds, String, Option<String>, Vec<u8>)> = stmt
+                    .query_row(params![sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .optional()?;
+                let Some((scanned_at, scanner, error, compressed)) = row else {
+                    continue;
+                };
+                let mut json = Vec::new();
+                flate2::read::GzDecoder::new(compressed.as_slice())
+                    .read_to_end(&mut json)
+                    .map_err(|e| StoreError::Decode(e.to_string()))?;
+                let findings = serde_json::from_slice(&json).map_err(|e| StoreError::Decode(e.to_string()))?;
+                out.insert(
+                    sha.clone(),
+                    crate::osv::StoredScan {
+                        scanned_at,
+                        scanner,
+                        error,
+                        findings,
+                    },
+                );
+            }
+            Ok(out)
         })
     }
 

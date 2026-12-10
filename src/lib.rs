@@ -37,6 +37,7 @@ pub mod jar;
 pub mod jobs;
 pub mod maven;
 pub mod models;
+pub mod osv;
 pub mod purl;
 pub mod resolver;
 pub mod sbom_format;

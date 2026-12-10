@@ -42,6 +42,7 @@ zip.rs         ZIP reader over a ByteSource (ranges or a scratch file), ZIP64, C
 jar.rs         Manifest parsing, which members are SBOMs
 actuator.rs    GET /sbom and /sbom/{id}
 sbom_format.rs Content-based format detection                                (py: services/sbom_format.py)
+osv.rs         osv-scanner v2 subprocess: batch then one-by-one, streamed report -> findings by SBOM digest (py: scan.py, services/osv.py)
 signatures.rs  OpenPGP (.asc) verification of jars and POMs: VKS keyserver, key checks, streamed verify (py: services/attestation.py)
 validate.rs    Streaming JSON Schema validation against the vendored schemas/ (py: validate_sbom)
 purl.rs        Maven PURL parsing; coordinates restricted to path-safe characters
@@ -57,6 +58,7 @@ Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> sto
 - Don't index `jobs` columns other than the key: DuckDB rewrites indexed rows on update, and claims update lease columns constantly.
 - Schema validation streams too: `validate.rs` interprets the vendored schemas over serde visitors, never a `serde_json::Value` of a document. Update a schema by replacing the file under `schemas/` (and its commit in `schemas/README.md`); `tests/validate.rs` runs the upstream conformance documents in `tests/fixtures/sboms/`.
 - Signature checks download whole jars: only ever as a `JobKind::Signature` job at `PRIORITY_SIGNATURE`, never on the lookup path, streamed (`signatures::verify_download`), capped at `max_archive_bytes`. `verified` means "signed by that key", never "by the project": keep the docs honest about it.
+- Vulnerability scans run in-process (`Resolver::scan_vulnerabilities`, scheduled or via `POST /osv/scan`), one at a time; SBOMs reach osv-scanner as scratch files exported with `osv::export_blob` (streamed, verified), and its report is parsed one package entry at a time. Nothing is recorded for a batch when the scanner is unavailable.
 - Never put SBOM content in the database, and never read a whole SBOM into memory (no `read_to_end`, `Vec<u8>` of content, `serde_json::Value` of a document). Stream through `AsyncBlobWriter` / `StagedBlob::reader` / `VerifiedReader`. `Store::save_component` moves staged blobs into place under the database lock, before the commit, and `sboms` stores only the digest.
 - DuckDB: `BIGINT` (not `INTEGER`, which is 32-bit), sequences for `pos`, `$n` parameters.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.
