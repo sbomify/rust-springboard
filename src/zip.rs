@@ -2,11 +2,21 @@
 //! wire.
 //!
 //! The parser is written against [`ByteSource`]: a remote file read with HTTP range requests
-//! ([`crate::maven`]), or a whole file in memory when the repository ignores `Range`. It handles
-//! ZIP64, stored and deflated members, and checks each member's CRC-32.
+//! ([`crate::maven`]), or a scratch file on disk when the repository ignores `Range`. It handles
+//! ZIP64, stored and deflated members, and checks each member's CRC-32. SBOM members are streamed
+//! with [`Archive::copy_entry`], never read whole.
 
 use std::future::Future;
 use std::io::Read;
+
+use flate2::{Decompress, FlushDecompress, Status};
+
+use crate::blobs::{AsyncBlobWriter, BlobError};
+
+/// Compressed bytes fetched per request when a member is streamed.
+pub const STREAM_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Uncompressed bytes inflated at a time when a member is streamed.
+const INFLATE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Bytes of a file, by range.
 pub trait ByteSource {
@@ -46,6 +56,9 @@ pub enum ZipError<E> {
     /// The file is not a ZIP this reader can use; reading it again will not help.
     #[error("{0}")]
     Corrupt(String),
+    /// Writing a streamed member to the blob store failed.
+    #[error(transparent)]
+    Store(BlobError),
 }
 
 fn corrupt<E>(message: impl Into<String>) -> ZipError<E> {
@@ -143,6 +156,187 @@ impl<S: ByteSource + Sync> Archive<S> {
         Ok(data)
     }
 
+    /// `len` bytes at `offset`, from what is already held if it covers them, otherwise from the
+    /// source. Unlike [`Archive::read`], nothing fetched here is kept.
+    async fn read_uncached(&self, offset: u64, len: u64) -> Result<Vec<u8>, ZipError<S::Error>> {
+        let end = offset.checked_add(len).ok_or_else(|| corrupt("offset overflow"))?;
+        if end > self.source.size() {
+            return Err(corrupt(format!(
+                "range {offset}..{end} is past the end of the file ({} bytes)",
+                self.source.size()
+            )));
+        }
+        for (start, data) in &self.chunks {
+            if *start <= offset && end <= start + data.len() as u64 {
+                let from = to_usize(offset - start)?;
+                return Ok(data[from..from + to_usize(len)?].to_vec());
+            }
+        }
+        let data = self.source.read_at(offset, len).await.map_err(ZipError::Source)?;
+        if data.len() as u64 != len {
+            return Err(corrupt(format!("short read: wanted {len} bytes, got {}", data.len())));
+        }
+        Ok(data)
+    }
+
+    /// Check `entry` can be read with at most `max_bytes` of output. Returns the offset of its data and
+    /// the start of that data (up to [`STREAM_CHUNK_BYTES`]), fetched in the same request as the
+    /// local header when the header is the length the central directory suggests.
+    async fn locate(&mut self, entry: &Entry, max_bytes: u64) -> Result<(u64, Vec<u8>), ZipError<S::Error>> {
+        if entry.size > max_bytes {
+            return Err(corrupt(format!(
+                "{} is {} bytes, over the {max_bytes} limit",
+                entry.name, entry.size
+            )));
+        }
+        if entry.flags & 1 != 0 {
+            return Err(corrupt(format!("{} is encrypted", entry.name)));
+        }
+        // A forged central directory can claim a tiny output but gigabytes of compressed input.
+        // Allow DEFLATE framing overhead for incompressible members.
+        let max_compressed = max_bytes.saturating_add(max_bytes / 1000).saturating_add(65_536);
+        if entry.compressed_size > max_compressed {
+            return Err(corrupt(format!(
+                "{}: compressed member exceeds the size limit",
+                entry.name
+            )));
+        }
+        if !matches!(entry.method, 0 | 8) {
+            return Err(corrupt(format!(
+                "{}: compression method {} is not supported",
+                entry.name, entry.method
+            )));
+        }
+        let remaining = self.source.size().saturating_sub(entry.header_offset);
+        if remaining < 30 {
+            return Err(corrupt(format!(
+                "{}: local header is past the end of the file",
+                entry.name
+            )));
+        }
+        let prefetch = entry.compressed_size.min(STREAM_CHUNK_BYTES);
+        let guess = 30u64
+            .saturating_add(entry.name.len() as u64)
+            .saturating_add(entry.central_extra_len)
+            .saturating_add(prefetch)
+            .min(remaining);
+        let head = self.read_uncached(entry.header_offset, guess).await?;
+        if u32_at(&head, 0) != Some(LOCAL_SIG) {
+            return Err(corrupt(format!("{}: bad local header", entry.name)));
+        }
+        let name_len = u64::from(u16_at(&head, 26).unwrap_or_default());
+        let extra_len = u64::from(u16_at(&head, 28).unwrap_or_default());
+        let data_offset = entry
+            .header_offset
+            .checked_add(30 + name_len + extra_len)
+            .ok_or_else(|| corrupt("offset overflow"))?;
+        let data_end = data_offset
+            .checked_add(entry.compressed_size)
+            .ok_or_else(|| corrupt("offset overflow"))?;
+        if data_end > self.source.size() {
+            return Err(corrupt(format!("{}: data is past the end of the file", entry.name)));
+        }
+        let header_len = to_usize(data_offset - entry.header_offset)?;
+        let prefetch = to_usize(prefetch)?;
+        let first = head
+            .get(header_len..)
+            .filter(|rest| rest.len() >= prefetch)
+            .map(|rest| rest[..prefetch].to_vec())
+            .unwrap_or_default();
+        Ok((data_offset, first))
+    }
+
+    /// Stream the uncompressed content of `entry` into `sink`, refused when larger than
+    /// `max_bytes`. The member is fetched [`STREAM_CHUNK_BYTES`] at a time and inflated as it
+    /// arrives, so neither its compressed nor its uncompressed content is held in memory; the size
+    /// and CRC-32 are checked as it goes, and a member that disagrees with its directory record is
+    /// [`ZipError::Corrupt`].
+    pub async fn copy_entry(
+        &mut self,
+        entry: &Entry,
+        max_bytes: u64,
+        sink: &mut AsyncBlobWriter,
+    ) -> Result<(), ZipError<S::Error>> {
+        let (data_offset, mut first) = self.locate(entry, max_bytes).await?;
+        let data_end = data_offset + entry.compressed_size;
+        let limit = entry.size.min(max_bytes);
+        let mut crc = crc32fast::Hasher::new();
+        let mut written = 0u64;
+        let mut inflater = Decompress::new(false);
+        let mut out = vec![0u8; INFLATE_BUFFER_BYTES];
+        let mut offset = data_offset;
+        let mut finished = entry.method == 0;
+
+        loop {
+            let input = if first.is_empty() {
+                let len = STREAM_CHUNK_BYTES.min(data_end - offset);
+                if len == 0 {
+                    Vec::new()
+                } else {
+                    self.read_uncached(offset, len).await?
+                }
+            } else {
+                std::mem::take(&mut first)
+            };
+            offset += input.len() as u64;
+            let at_end = offset == data_end;
+
+            if entry.method == 0 {
+                written += input.len() as u64;
+                if written > limit {
+                    return Err(corrupt(format!("{}: longer than its directory record", entry.name)));
+                }
+                crc.update(&input);
+                sink.write(&input).await.map_err(ZipError::Store)?;
+            } else {
+                let mut rest = input.as_slice();
+                loop {
+                    let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
+                    let status = inflater
+                        .decompress(rest, &mut out, FlushDecompress::None)
+                        .map_err(|e| corrupt(format!("{}: {e}", entry.name)))?;
+                    let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(usize::MAX);
+                    let produced = usize::try_from(inflater.total_out() - before_out).unwrap_or(usize::MAX);
+                    rest = &rest[consumed.min(rest.len())..];
+                    written += produced as u64;
+                    if written > limit {
+                        return Err(corrupt(format!("{}: inflates past its directory record", entry.name)));
+                    }
+                    crc.update(&out[..produced]);
+                    sink.write(&out[..produced]).await.map_err(ZipError::Store)?;
+                    if status == Status::StreamEnd {
+                        finished = true;
+                        break;
+                    }
+                    // More output may be pending only when the buffer came back full.
+                    if produced < out.len() && (rest.is_empty() || consumed == 0) {
+                        if consumed == 0 && produced == 0 && !rest.is_empty() {
+                            return Err(corrupt(format!("{}: deflate stream does not progress", entry.name)));
+                        }
+                        break;
+                    }
+                }
+            }
+            // A deflated member ends at its end-of-stream marker; a stored one at the end of its data.
+            if at_end || (entry.method == 8 && finished) {
+                break;
+            }
+        }
+        if !finished {
+            return Err(corrupt(format!("{}: deflate stream is truncated", entry.name)));
+        }
+        if written != entry.size {
+            return Err(corrupt(format!(
+                "{}: expected {} bytes, got {written}",
+                entry.name, entry.size
+            )));
+        }
+        if crc.finalize() != entry.crc32 {
+            return Err(corrupt(format!("{}: CRC-32 mismatch", entry.name)));
+        }
+        Ok(())
+    }
+
     /// Every member, from the central directory.
     pub async fn entries(&mut self) -> Result<Vec<Entry>, ZipError<S::Error>> {
         let size = self.source.size();
@@ -186,58 +380,15 @@ impl<S: ByteSource + Sync> Archive<S> {
         parse_central_directory(&cd, count)
     }
 
-    /// The uncompressed content of `entry`, refused when larger than `max_bytes`.
+    /// The uncompressed content of `entry` in memory, refused when larger than `max_bytes`. Only for
+    /// small members such as the manifest; stream anything else with [`Archive::copy_entry`].
     pub async fn read_entry(&mut self, entry: &Entry, max_bytes: u64) -> Result<Vec<u8>, ZipError<S::Error>> {
-        if entry.size > max_bytes {
-            return Err(corrupt(format!(
-                "{} is {} bytes, over the {max_bytes} limit",
-                entry.name, entry.size
-            )));
-        }
-        if entry.flags & 1 != 0 {
-            return Err(corrupt(format!("{} is encrypted", entry.name)));
-        }
-        // A forged central directory can claim a tiny output but gigabytes of
-        // compressed input. Bound it before even the speculative header read.
-        // Allow DEFLATE framing overhead for incompressible members.
-        let max_compressed = max_bytes.saturating_add(max_bytes / 1000).saturating_add(65_536);
-        if entry.compressed_size > max_compressed {
-            return Err(corrupt(format!(
-                "{}: compressed member exceeds the size limit",
-                entry.name
-            )));
-        }
-        if !matches!(entry.method, 0 | 8) {
-            return Err(corrupt(format!(
-                "{}: compression method {} is not supported",
-                entry.name, entry.method
-            )));
-        }
-        // Local header, name and extra field, then the data. Guess the local extra field is as long as
-        // the central one; read again if it isn't.
-        let remaining = self.source.size().saturating_sub(entry.header_offset);
-        if remaining < 30 {
-            return Err(corrupt(format!(
-                "{}: local header is past the end of the file",
-                entry.name
-            )));
-        }
-        let guess = 30u64
-            .saturating_add(entry.name.len() as u64)
-            .saturating_add(entry.central_extra_len)
-            .saturating_add(entry.compressed_size)
-            .min(remaining);
-        let head = self.read(entry.header_offset, guess).await?;
-        if u32_at(&head, 0) != Some(LOCAL_SIG) {
-            return Err(corrupt(format!("{}: bad local header", entry.name)));
-        }
-        let name_len = u64::from(u16_at(&head, 26).unwrap_or_default());
-        let extra_len = u64::from(u16_at(&head, 28).unwrap_or_default());
-        let data_offset = entry
-            .header_offset
-            .checked_add(30 + name_len + extra_len)
-            .ok_or_else(|| corrupt("offset overflow"))?;
-        let data = self.read(data_offset, entry.compressed_size).await?;
+        let (data_offset, first) = self.locate(entry, max_bytes).await?;
+        let data = if first.len() as u64 == entry.compressed_size {
+            first
+        } else {
+            self.read_uncached(data_offset, entry.compressed_size).await?
+        };
         let content = match entry.method {
             0 => data,
             8 => {
@@ -438,6 +589,64 @@ mod tests {
         let mut archive = Archive::new(bytes, None);
         let entries = archive.entries().await.unwrap();
         assert!(matches!(archive.read_entry(&entries[0], 1024).await, Err(ZipError::Corrupt(m)) if m.contains("CRC")));
+    }
+
+    /// Pseudo-random bytes: deflate barely shrinks them, so a member spans several fetch chunks.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u32 = 0x9e37_79b9;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streams_members_across_fetch_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = crate::blobs::BlobStore::open(dir.path()).unwrap();
+        let big = noise(usize::try_from(3 * STREAM_CHUNK_BYTES).unwrap() + 12_345);
+        let bytes = build(
+            &[
+                ("deflated.bin", &big, CompressionMethod::Deflated),
+                ("stored.bin", &big, CompressionMethod::Stored),
+                ("small.json", b"{}", CompressionMethod::Deflated),
+            ],
+            false,
+        );
+        let mut archive = Archive::new(bytes, None);
+        let entries = archive.entries().await.unwrap();
+        for e in &entries {
+            let mut w = AsyncBlobWriter::new(&blobs, 8 << 20).await.unwrap();
+            archive.copy_entry(e, 8 << 20, &mut w).await.unwrap();
+            let staged = w.finish().await.unwrap();
+            let want: &[u8] = if e.name == "small.json" { b"{}" } else { &big };
+            assert_eq!(staged.sha256, crate::blobs::digest(want), "{}", e.name);
+        }
+        // Over the limit: refused from the directory record, before reading the member.
+        let mut w = AsyncBlobWriter::new(&blobs, 1 << 20).await.unwrap();
+        assert!(matches!(
+            archive.copy_entry(&entries[0], 1 << 20, &mut w).await,
+            Err(ZipError::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn streamed_members_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = crate::blobs::BlobStore::open(dir.path()).unwrap();
+        let mut bytes = build(&[("a.txt", b"hello world", CompressionMethod::Stored)], false);
+        let at = bytes.windows(5).position(|w| w == b"hello").unwrap();
+        bytes[at] = b'j';
+        let mut archive = Archive::new(bytes, None);
+        let entries = archive.entries().await.unwrap();
+        let mut w = AsyncBlobWriter::new(&blobs, 1024).await.unwrap();
+        assert!(
+            matches!(archive.copy_entry(&entries[0], 1024, &mut w).await, Err(ZipError::Corrupt(m)) if m.contains("CRC"))
+        );
     }
 
     #[tokio::test]

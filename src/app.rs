@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use std::io::Read as _;
+
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +28,7 @@ use crate::config::Settings;
 use crate::models::{ComponentRecord, EntityKind, ReleaseRecord, SbomRecord};
 use crate::purl::{self, MavenCoordinates, PurlError};
 use crate::resolver::{LookupError, Resolver};
-use crate::store::StoreError;
+use crate::store::{Store, StoreError};
 use crate::{TEA_VERSION, tea, uuids};
 
 /// Shared state of the handlers.
@@ -829,14 +832,57 @@ async fn download(
         return Ok((StatusCode::NOT_MODIFIED, out).into_response());
     }
     let uuid = sbom.uuid;
-    let (content, media_type) = state
-        .resolver
-        .store()
-        .call(move |s| s.sbom_content(&uuid))
+    let store = state.resolver.store().clone();
+    let (sha256, media_type) = store
+        .call(move |s| s.sbom_blob(&uuid))
         .await?
         .ok_or_else(ApiError::unknown)?;
     out.insert(header::CONTENT_TYPE, value(&media_type)?);
-    Ok((out, content).into_response())
+    out.insert(header::CONTENT_LENGTH, HeaderValue::from(sbom.size));
+    Ok((out, stream_blob(&store, sha256).await?).into_response())
+}
+
+/// Chunks of a streamed SBOM in flight between the reading thread and the response.
+const DOWNLOAD_QUEUE_CHUNKS: usize = 4;
+/// Bytes read from disk per chunk of a streamed SBOM.
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The SBOM `sha256` as a response body, streamed from disk: at most
+/// [`DOWNLOAD_QUEUE_CHUNKS`] chunks are in memory at once, however large the SBOM. Content that does
+/// not match its digest ends the body with an error, so the client sees a broken response, never a
+/// complete tampered one.
+async fn stream_blob(store: &Store, sha256: String) -> Result<Body, ApiError> {
+    let blobs = store.blobs().clone();
+    let digest = sha256.clone();
+    let reader = tokio::task::spawn_blocking(move || blobs.open_verified(&digest))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let Some(mut reader) = reader else {
+        return Err(ApiError::Internal(format!("SBOM blob {sha256} is missing")));
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(DOWNLOAD_QUEUE_CHUNKS);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                        break; // the client went away
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(blob = %sha256, error = %e, "streaming an SBOM failed");
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let chunks = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    Ok(Body::from_stream(chunks))
 }
 
 async fn download_latest(

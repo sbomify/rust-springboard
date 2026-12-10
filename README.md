@@ -1,11 +1,9 @@
-# rust-springboard
+# rusty-springboard
 
 [![CI](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/sbomify/rusty-springboard/actions/workflows/ci.yaml)
 [![License](https://img.shields.io/github/license/sbomify/rusty-springboard.svg)](https://github.com/sbomify/rusty-springboard/blob/master/LICENSE)
 
 A [Transparency Exchange API (TEA)](https://github.com/CycloneDX/transparency-exchange-api) server for the SBOMs that Spring Boot applications carry. It is the Spring Boot counterpart of [pypi-tea](https://github.com/sbomify/pypi-tea), written in Rust on the [libtea-rs](https://github.com/sbomify/libtea-rs) models (`libtea-core`).
-
-The repository is `sbomify/rusty-springboard`; the crate and the binary are still called `rust-springboard`.
 
 Since [Spring Boot 3.3](https://spring.io/blog/2024/05/24/sbom-support-in-spring-boot-3-3/), a build with the CycloneDX plugin embeds the application's SBOM in its uber jar and names it in the manifest:
 
@@ -16,7 +14,7 @@ Sbom-Location: META-INF/sbom/application.cdx.json
 Sbom-Format: CycloneDX
 ```
 
-The running application serves the same SBOM, and any additional ones, from the `sbom` actuator endpoint (`GET /actuator/sbom` lists the ids, `GET /actuator/sbom/{id}` returns one). rust-springboard makes both discoverable through TEA. Give it a PURL like `pkg:maven/com.example/orders@2.1.0` and it returns the SBOMs.
+The running application serves the same SBOM, and any additional ones, from the `sbom` actuator endpoint (`GET /actuator/sbom` lists the ids, `GET /actuator/sbom/{id}` returns one). rusty-springboard makes both discoverable through TEA. Give it a PURL like `pkg:maven/com.example/orders@2.1.0` and it returns the SBOMs.
 
 ## How it works
 
@@ -24,15 +22,15 @@ SBOMs come from two sources:
 
 - **Maven repositories** (Maven Central by default, or a Nexus or Artifactory). On a lookup of an unknown release, the server:
   1. reads the end of the jar with one suffix `Range` request, which gives the file size and usually the whole ZIP central directory
-  2. reads the manifest and every member that `Sbom-Location` names or that sits under `META-INF/sbom/`, with one range request each. A 70 MB jar costs a few KB.
-  3. detects each SBOM's format from its content (CycloneDX JSON or XML, SPDX JSON, tag-value or RDF)
-  4. stores the result. A released jar never changes, so the server never fetches it again.
-- **Actuator endpoints.** Running applications listed in a targets file are polled at `/actuator/sbom`. The release is identified from the `application` SBOM's `metadata.component` (its `purl`, or `version`). A release that an actuator reports is answered without asking the repository.
+  2. reads the manifest, then streams every member that `Sbom-Location` names or that sits under `META-INF/sbom/` straight to disk: fetched in 1 MiB range requests and inflated as it arrives, never held in memory. A 70 MB jar costs a few KB.
+  3. detects each SBOM's format from its content (CycloneDX JSON or XML, SPDX JSON, tag-value or RDF), from the first 64 KiB plus, for JSON, one streaming pass
+  4. stores the result: records in DuckDB, SBOM content as files on disk. A released jar never changes, so the server never fetches it again.
+- **Actuator endpoints.** Running applications listed in a targets file are polled at `/actuator/sbom`; each SBOM is streamed to disk the same way. The release is identified from the `application` SBOM's `metadata.component` (its `purl`, or `version`). A release that an actuator reports is answered without asking the repository.
 
 ```mermaid
 graph LR
-    Client -->|TEI / PURL| API["rust-springboard<br/>(axum)"]
-    API <-->|reads| DB[("SQLite (WAL)<br/>records, metadata")]
+    Client -->|TEI / PURL| API["rusty-springboard<br/>(axum)"]
+    API <-->|reads| DB[("DuckDB<br/>records, metadata")]
     API -->|downloads| Blobs[("SBOM files<br/>by SHA-256")]
     API -->|unknown release| Resolver
     Resolver -->|range requests| Maven["Maven repository"]
@@ -41,20 +39,21 @@ graph LR
     Resolver -->|SBOM content| Blobs
 ```
 
-Traffic can't turn into unbounded upstream work:
+Traffic can't turn into unbounded upstream work, and no SBOM can exhaust memory:
 
-- **Stored releases never go upstream.** Records and metadata are in SQLite; SBOM content is on disk (below).
+- **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
 - **One resolution per jar.** Concurrent lookups of the same jar share one resolution, and at most `SPRINGBOARD_WORKER_CONCURRENCY` resolutions reach upstream at once.
 - **Lookups are bounded.** A lookup of an unknown release waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The resolution carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` resolutions are in flight, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
 - **Every request has a deadline** (`SPRINGBOARD_REQUEST_TIMEOUT_SECONDS`).
+- **SBOMs are never held in memory.** An SBOM is untrusted input of any size: it is streamed in, inspected, stored and served without ever being read whole, and each one is capped at 32 MiB on disk ([SBOM storage](#sbom-storage)).
 
 ## Quick start
 
 ```bash
 git clone https://github.com/sbomify/rusty-springboard.git
 cd rusty-springboard
-cargo run --release              # serves http://localhost:8000, writes springboard.db and sboms/
+cargo run --release              # serves http://localhost:8000, writes springboard.duckdb and sboms/
 
 # Or resolve one release from the command line:
 cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
@@ -62,13 +61,16 @@ cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
 
 ### SBOM storage
 
-SBOM documents are not stored in SQLite. Each distinct SBOM is one gzip file under `SPRINGBOARD_SBOM_DIR`, named by the SHA-256 of its content and fanned out by the first two byte pairs (`sboms/ab/cd/abcd….gz`), so no directory grows past 65 536 entries. SQLite keeps only which artifact points at which digest.
+SBOM documents are never stored in the database and never held in memory: an SBOM is untrusted input of any size. Each distinct SBOM is one gzip file under `SPRINGBOARD_SBOM_DIR`, named by the SHA-256 of its content and fanned out by the first two byte pairs (`sboms/ab/cd/abcd….gz`), so no directory grows past 65 536 entries. DuckDB keeps only which artifact points at which digest.
+
+- **Streamed in.** A jar member is fetched 1 MiB at a time and inflated as it arrives; an actuator response is read chunk by chunk. Either way the content goes straight to a staging file, hashed, compressed and counted against a hard 32 MiB cap as it goes. A repository that ignores `Range` has its whole archive spooled to a scratch file, not memory.
+- **Inspected without loading.** The format is recognised from the first 64 KiB, plus, for JSON, one streaming pass that keeps only a few short top-level fields (and `metadata.component`) and skips everything else as it parses.
+- **Streamed out.** Downloads are read from disk 64 KiB at a time, with `Content-Length` set; at most four chunks are in flight per download.
 
 - **Deduplicated.** Identical SBOMs share one file.
 - **Crash-safe.** A file is written to a temporary name, flushed and renamed into place, before the database row that points at it is committed.
-- **Verified.** Every read is checked against the file's name; a mismatch is an error, not served.
+- **Verified.** Every read is hashed as it streams; content that does not match the file's name ends the response with an error, so a client never receives a tampered SBOM as complete.
 - **Cleaned up.** When a component is stored again, files no artifact points at any more are deleted.
-- **Migrated.** A database from an earlier version, with SBOM content inline, is moved to the directory on startup in one transaction, then vacuumed.
 
 Back up the database and the directory together. Both must be on persistent storage.
 
@@ -78,7 +80,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 
 | Variable | Default | Description |
 |---|---|---|
-| `SPRINGBOARD_DATABASE_PATH` | `springboard.db` | SQLite database file: records and metadata |
+| `SPRINGBOARD_DATABASE_PATH` | `springboard.duckdb` | DuckDB database file: records and metadata |
 | `SPRINGBOARD_SBOM_DIR` | `sboms` | Directory of SBOM content (see [SBOM storage](#sbom-storage)) |
 | `SPRINGBOARD_SERVER_ROOT_URL` | `http://localhost:8000` | Public root URL, used in discovery responses and `Content-Location` |
 | `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
@@ -88,7 +90,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Resolutions talking to upstream at once |
 | `SPRINGBOARD_REQUEST_TIMEOUT_SECONDS` | `30` | Hard per-request deadline |
 | `SPRINGBOARD_UPSTREAM_TIMEOUT_SECONDS` | `30` | Timeout of one upstream HTTP request |
-| `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, from a repository that ignores `Range` |
+| `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, to a scratch file on disk, from a repository that ignores `Range` |
 | `SPRINGBOARD_MISSING_RETRY_SECONDS` | `3600` | How long a missing jar is remembered |
 | `SPRINGBOARD_ACTUATOR_TARGETS` | unset | Actuator targets file (TOML, below) |
 | `SPRINGBOARD_ACTUATOR_POLL_SECONDS` | `900` | How often actuator targets are polled |
@@ -118,7 +120,7 @@ Actuator URLs are never published: an actuator component has no distribution.
 
 ## TEA endpoints
 
-rust-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.
+rusty-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-exchange-api). `/.well-known/tea` advertises it at `/v1.0.0`, and the same API also answers at the root.
 
 | Endpoint | Description |
 |---|---|
@@ -138,12 +140,12 @@ rust-springboard serves [TEA 1.0.0](https://github.com/CycloneDX/transparency-ex
 | `GET /artifact/{uuid}/latest/download`, `/artifact/{uuid}/1/download` | Download the SBOM |
 | `GET /healthz` | `200` when the database answers |
 
-How rust-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
+How rusty-springboard fills in what TEA leaves to the server. These choices match pypi-tea's:
 
 - **PURLs.** `pkg:maven/<groupId>/<artifactId>@<version>` names the release's main jar. The `classifier` qualifier selects another jar of the release, for example `?classifier=exec` when the repackaged jar is published beside the plain one, and `type=war` selects a war. `repository_url` is ignored, because only the configured repository is ever read. Non-Maven PURLs find only what actuators reported. `-SNAPSHOT` versions are not supported: repositories publish them under timestamped file names.
 - **Paging.** Lists take `pageSize` (1 to 100, default 25) and return `hasNext` and `nextPageToken`. A token only works with the path, filters and sort that produced it. Otherwise the answer is `400 INVALID_PAGE_TOKEN`.
 - **Sorting.** `sortField` and `sortOrder` follow the spec, and ties are broken by `uuid`. Versions sort as strings. Across the whole catalog, `/productReleases` and `/componentReleases` sort only by `createdDate`; any other `sortField` there is `400 INVALID_REQUEST`.
-- **Dates.** `createdDate` is when rust-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
+- **Dates.** `createdDate` is when rusty-springboard first stored the release. `releaseDate` is the jar's `Last-Modified` in the repository.
 - **Artifacts.** Each SBOM has one revision, version `1`. The server hosts the SBOM itself, so its format has no `url`, and clients download it from `/artifact/{uuid}/1/download`. That URL sends a strong `ETag` and answers `If-None-Match` with `304`. No SBOM has a signature, so the signature downloads answer `404 SIGNATURE_NOT_FOUND`. A new actuator poll at the same version replaces the content under the same UUID.
 - **Lifecycle (CLE).** Neither source publishes lifecycle data, so the `/cle` endpoints answer `404 NOT_IMPLEMENTED`.
 
@@ -192,7 +194,7 @@ cargo deny check
 
 The integration tests run the real server against a fake Maven repository (wiremock, with `Range` support) and fake actuators, and drive it with `libtea-client`.
 
-MSRV is Rust 1.89, set by rusqlite.
+MSRV is Rust 1.89. DuckDB is compiled from source (C++, bundled), so a cold build takes several minutes; `Cargo.toml` turns off its debug info, which would otherwise be gigabytes.
 
 ### libtea dependency
 

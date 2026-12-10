@@ -3,14 +3,18 @@
 //! The first request is a suffix range (`Range: bytes=-65536`): its `206` carries the file size and,
 //! for most jars, the whole central directory. The manifest and SBOM members are then read with one
 //! range request each, so a 50 MB jar costs a few KB. A repository that ignores `Range` answers the
-//! first request with the whole file, which is read into memory up to
-//! [`Settings::max_archive_bytes`](crate::config::Settings::max_archive_bytes).
+//! first request with the whole file, which is streamed to a scratch file on disk (never held in
+//! memory) up to [`Settings::max_archive_bytes`](crate::config::Settings::max_archive_bytes).
+
+use std::io::SeekFrom;
 
 use libtea_core::ChecksumAlgorithm;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, LAST_MODIFIED, RANGE};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use url::Url;
 
+use crate::blobs::{BlobStore, SpillFile};
 use crate::models::{Digest, Seconds};
 use crate::purl::MavenCoordinates;
 use crate::zip::{Archive, ByteSource, TAIL_BYTES};
@@ -47,6 +51,28 @@ pub(crate) async fn read_bounded(resp: reqwest::Response, url: &str, max: u64) -
     Ok(Some(body))
 }
 
+/// Stream a response body into `sink`, at most `max` bytes. `Ok(false)` if it is longer; the body is
+/// never held in memory.
+pub(crate) async fn stream_bounded(
+    resp: reqwest::Response,
+    url: &str,
+    max: u64,
+    sink: &mut crate::blobs::AsyncBlobWriter,
+) -> Result<bool, FetchError> {
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Ok(false);
+    }
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::http(url, &e))? {
+        match sink.write(&chunk).await {
+            Ok(()) => {}
+            Err(crate::blobs::BlobError::TooLarge(_)) => return Ok(false),
+            Err(e) => return Err(FetchError(format!("{url}: storing the body: {e}"))),
+        }
+    }
+    Ok(true)
+}
+
 /// Parse an HTTP date (`Last-Modified`).
 #[must_use]
 pub fn parse_http_date(value: &str) -> Option<Seconds> {
@@ -64,8 +90,15 @@ pub enum RemoteSource {
         /// File size.
         size: u64,
     },
-    /// The repository ignored `Range` and sent the whole file.
-    Whole(Vec<u8>),
+    /// The repository ignored `Range` and sent the whole file, now in a scratch file on disk.
+    Whole {
+        /// The scratch file, read by seeking.
+        file: tokio::sync::Mutex<tokio::fs::File>,
+        /// File size.
+        size: u64,
+        /// Deletes the scratch file when the archive is dropped.
+        spill: SpillFile,
+    },
 }
 
 impl ByteSource for RemoteSource {
@@ -73,14 +106,21 @@ impl ByteSource for RemoteSource {
 
     fn size(&self) -> u64 {
         match self {
-            Self::Ranged { size, .. } => *size,
-            Self::Whole(bytes) => bytes.len() as u64,
+            Self::Ranged { size, .. } | Self::Whole { size, .. } => *size,
         }
     }
 
     async fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>, FetchError> {
         match self {
-            Self::Whole(bytes) => Ok(bytes.read_at(offset, len).await.unwrap_or_else(|never| match never {})),
+            Self::Whole { file, spill, .. } => {
+                let shown = spill.path().display().to_string();
+                let io = |e: std::io::Error| FetchError(format!("{shown}: {e}"));
+                let mut buf = vec![0u8; usize::try_from(len).map_err(|e| FetchError(e.to_string()))?];
+                let mut file = file.lock().await;
+                file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
+                file.read_exact(&mut buf).await.map_err(io)?;
+                Ok(buf)
+            }
             Self::Ranged { client, url, .. } => {
                 if len == 0 {
                     return Ok(Vec::new());
@@ -168,8 +208,9 @@ impl MavenRepository {
         self.base.join(&path).ok()
     }
 
-    /// Open the archive `coords` names.
-    pub async fn open(&self, coords: &MavenCoordinates) -> Result<Lookup, FetchError> {
+    /// Open the archive `coords` names. If the repository ignores `Range`, the archive is streamed to
+    /// a scratch file in `spill`.
+    pub async fn open(&self, coords: &MavenCoordinates, spill: &BlobStore) -> Result<Lookup, FetchError> {
         let Some(url) = self.archive_url(coords) else {
             return Ok(Lookup::NotFound);
         };
@@ -213,17 +254,44 @@ impl MavenRepository {
                 })))
             }
             StatusCode::OK => {
-                let Some(body) = read_bounded(resp, &url, self.max_archive_bytes).await? else {
-                    return Ok(Lookup::TooLarge(format!(
+                let too_large = || {
+                    Lookup::TooLarge(format!(
                         "the repository ignores Range and the archive is over {} bytes",
                         self.max_archive_bytes
-                    )));
+                    ))
+                };
+                if resp.content_length().is_some_and(|n| n > self.max_archive_bytes) {
+                    return Ok(too_large());
+                }
+                let spill = spill.spill_file();
+                let io = |e: std::io::Error| FetchError(format!("{}: {e}", spill.path().display()));
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .open(spill.path())
+                    .await
+                    .map_err(io)?;
+                let mut resp = resp;
+                let mut size = 0u64;
+                while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::http(&url, &e))? {
+                    size += chunk.len() as u64;
+                    if size > self.max_archive_bytes {
+                        return Ok(too_large());
+                    }
+                    file.write_all(&chunk).await.map_err(io)?;
+                }
+                file.flush().await.map_err(io)?;
+                let source = RemoteSource::Whole {
+                    file: tokio::sync::Mutex::new(file),
+                    size,
+                    spill,
                 };
                 Ok(Lookup::Found(Box::new(RemoteArchive {
                     url,
-                    size: body.len() as u64,
+                    size,
                     last_modified,
-                    archive: Archive::new(RemoteSource::Whole(body), None),
+                    archive: Archive::new(source, None),
                 })))
             }
             status => Err(FetchError::status(&url, status)),

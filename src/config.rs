@@ -33,13 +33,13 @@ pub enum ConfigError {
 /// upper case (`SPRINGBOARD_DATABASE_PATH`, ...).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// SQLite database file: records and metadata only.
+    /// DuckDB database file: records and metadata only.
     pub database_path: PathBuf,
     /// Directory of SBOM content, one gzip file per distinct SBOM, named by its SHA-256.
     pub sbom_dir: PathBuf,
     /// Public root URL, used in discovery responses and `Content-Location`. No trailing slash.
     pub server_root_url: String,
-    /// Listen address of `rust-springboard serve`.
+    /// Listen address of `rusty-springboard serve`.
     pub bind: SocketAddr,
     /// Maven repository to read jars from; `None` (an empty variable) turns Maven lookups off.
     pub maven_repository_url: Option<Url>,
@@ -51,7 +51,7 @@ pub struct Settings {
     pub worker_concurrency: usize,
     /// Hard deadline of one API request.
     pub request_timeout: Duration,
-    /// Largest archive downloaded whole, from a repository that ignores `Range`.
+    /// Largest archive downloaded whole (to a scratch file on disk), from a repository that ignores `Range`.
     pub max_archive_bytes: u64,
     /// How long a release the repository does not have is remembered as missing.
     pub missing_retry: Duration,
@@ -66,7 +66,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            database_path: PathBuf::from("springboard.db"),
+            database_path: PathBuf::from("springboard.duckdb"),
             sbom_dir: PathBuf::from("sboms"),
             server_root_url: "http://localhost:8000".to_owned(),
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),

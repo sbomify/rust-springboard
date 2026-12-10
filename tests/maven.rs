@@ -305,3 +305,43 @@ async fn discovery_by_tei() {
         .unwrap_err();
     assert!(matches!(err, ClientError::Unresolved { .. }), "{err:?}");
 }
+
+#[tokio::test]
+async fn streams_a_large_sbom_end_to_end() {
+    let repo = MockServer::start().await;
+    // About 6 MiB of mostly incompressible JSON: even deflated, the member spans several fetches.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let noise: Vec<u8> = (0..3_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect();
+    let sbom = serde_json::to_vec(&serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "components": [{"type": "data", "name": "blob", "description": hex::encode(noise)}],
+        "metadata": {"component": {"name": "demo", "version": "1.0.0", "purl": PURL}},
+    }))
+    .unwrap();
+    publish(&repo, JAR, spring_boot_jar(Some(&sbom)), true, Duration::ZERO).await;
+    let server = start(Some(&repo), |_| {}).await;
+    let service = server.service();
+
+    let found = service.discover_identifier(None, Some(PURL)).await.unwrap();
+    let release = service.get_product_release(found[0].product_release).await.unwrap();
+    let artifact = &release.latest_collection.artifacts[0];
+    let format = &artifact.formats[0];
+    assert_eq!(format.media_type, "application/vnd.cyclonedx+json");
+    assert_eq!(format.checksums.as_deref().unwrap()[0].hex_value(), sha256_hex(&sbom));
+
+    // The body is streamed from disk, with its length declared up front.
+    let resp = reqwest::get(format!("{}/artifact/{}/latest/download", server.base(), artifact.uuid))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.content_length(), Some(sbom.len() as u64));
+    assert_eq!(resp.bytes().await.unwrap(), sbom);
+}

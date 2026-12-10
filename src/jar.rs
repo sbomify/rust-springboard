@@ -13,15 +13,19 @@
 
 use std::collections::BTreeMap;
 
-use crate::sbom_format::{self, Detected};
+use crate::blobs::{AsyncBlobWriter, BlobError, BlobStore, StagedBlob};
+use crate::sbom_format::{self, Inspection};
 use crate::zip::{Archive, ByteSource, Entry, ZipError};
 
 /// Where Spring Boot puts SBOMs.
 pub const SBOM_DIR: &str = "META-INF/sbom/";
 /// The manifest member.
 pub const MANIFEST: &str = "META-INF/MANIFEST.MF";
-/// Largest SBOM or manifest read.
+/// Largest SBOM stored. SBOMs are streamed to disk, never held in memory, so this bounds disk use
+/// per SBOM, not memory.
 pub const MAX_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest manifest read. The manifest is the one member parsed in memory.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// Most SBOM candidates read from one archive.
 pub const MAX_SBOMS: usize = 32;
 
@@ -81,19 +85,30 @@ impl Manifest {
     }
 }
 
-/// An SBOM read from an archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An SBOM read from an archive, staged on disk.
+#[derive(Debug)]
 pub struct FoundSbom {
     /// Member path.
     pub path: String,
-    /// Detected format.
-    pub detected: Detected,
-    /// The content.
-    pub content: Vec<u8>,
+    /// Detected format and subject.
+    pub inspection: Inspection,
+    /// The content, staged in the blob store.
+    pub staged: StagedBlob,
+}
+
+/// Inspect staged content on the blocking pool: format from its prefix, and for JSON one streaming
+/// pass over the staged file. `None` if it is not an SBOM.
+pub async fn inspect_staged(staged: StagedBlob) -> Result<Option<(Inspection, StagedBlob)>, BlobError> {
+    tokio::task::spawn_blocking(move || {
+        let inspection = sbom_format::inspect(staged.prefix(), || staged.reader().ok());
+        inspection.map(|i| (i, staged))
+    })
+    .await
+    .map_err(|e| BlobError::Task(e.to_string()))
 }
 
 /// What an archive holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Scan {
     /// The manifest, if there is one.
     pub manifest: Manifest,
@@ -115,12 +130,16 @@ impl Scan {
 ///
 /// A member that is too large or isn't an SBOM is noted in [`Scan::skipped`]; an archive that can't
 /// be read at all is an error.
-pub async fn scan<S: ByteSource + Sync>(archive: &mut Archive<S>) -> Result<Scan, ZipError<S::Error>> {
+/// SBOM content is streamed into `blobs` as it is inflated; see [`Archive::copy_entry`].
+pub async fn scan<S: ByteSource + Sync>(
+    archive: &mut Archive<S>,
+    blobs: &BlobStore,
+) -> Result<Scan, ZipError<S::Error>> {
     let entries = archive.entries().await?;
     let by_name: BTreeMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
     let mut scan = Scan::default();
     if let Some(entry) = by_name.get(MANIFEST) {
-        scan.manifest = Manifest::parse(&archive.read_entry(entry, 1024 * 1024).await?);
+        scan.manifest = Manifest::parse(&archive.read_entry(entry, MAX_MANIFEST_BYTES).await?);
     }
 
     let mut wanted: Vec<&Entry> = Vec::new();
@@ -147,12 +166,16 @@ pub async fn scan<S: ByteSource + Sync>(archive: &mut Archive<S>) -> Result<Scan
                 .push((entry.name.clone(), format!("{} bytes is over the limit", entry.size)));
             continue;
         }
-        let content = archive.read_entry(entry, MAX_MEMBER_BYTES).await?;
-        match sbom_format::detect(&content) {
-            Some(detected) => scan.sboms.push(FoundSbom {
+        let mut writer = AsyncBlobWriter::new(blobs, MAX_MEMBER_BYTES)
+            .await
+            .map_err(ZipError::Store)?;
+        archive.copy_entry(entry, MAX_MEMBER_BYTES, &mut writer).await?;
+        let staged = writer.finish().await.map_err(ZipError::Store)?;
+        match inspect_staged(staged).await.map_err(ZipError::Store)? {
+            Some((inspection, staged)) => scan.sboms.push(FoundSbom {
                 path: entry.name.clone(),
-                detected,
-                content,
+                inspection,
+                staged,
             }),
             None => scan
                 .skipped

@@ -1,5 +1,5 @@
-//! SQLite storage of records and metadata. All SQL lives here. SBOM content is not in SQLite: it
-//! lives on disk in a [`BlobStore`], and `sboms` keeps only each artifact's digest.
+//! DuckDB storage of records and metadata. All SQL lives here. SBOM content is not in the database:
+//! it lives on disk in a [`BlobStore`], and `sboms` keeps only each artifact's digest.
 //!
 //! | Table | Contents |
 //! |---|---|
@@ -12,24 +12,23 @@
 //!
 //! Every list is read in index order with keyset cursors, never `OFFSET`.
 
-use std::collections::HashSet;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use duckdb::{Connection, OptionalExt, params};
 use uuid::Uuid;
 
-use crate::blobs::{self, BlobError, BlobStore, PreparedBlob};
+use crate::blobs::{BlobError, BlobStore, StagedBlob};
 use crate::models::{ComponentRecord, Entity, EntityKind, ReleaseRecord, Seconds};
 use crate::uuids;
 
 /// A storage failure.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// SQLite failed.
+    /// DuckDB failed.
     #[error("database: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Database(#[from] duckdb::Error),
     /// The SBOM blob store failed.
     #[error("SBOM store: {0}")]
     Blob(#[from] BlobError),
@@ -45,52 +44,52 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 const SCHEMA: &str = r"
+CREATE SEQUENCE IF NOT EXISTS releases_pos START 1;
+CREATE SEQUENCE IF NOT EXISTS components_pos START 1;
 CREATE TABLE IF NOT EXISTS products (
-    purl TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    uuid TEXT NOT NULL
+    purl VARCHAR PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    uuid VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS products_by_name ON products (name, uuid);
 CREATE TABLE IF NOT EXISTS releases (
-    pos INTEGER PRIMARY KEY AUTOINCREMENT,
-    product_purl TEXT NOT NULL REFERENCES products (purl),
-    version TEXT NOT NULL,
-    first_seen INTEGER NOT NULL,
+    pos BIGINT PRIMARY KEY DEFAULT nextval('releases_pos'),
+    product_purl VARCHAR NOT NULL,
+    version VARCHAR NOT NULL,
+    first_seen BIGINT NOT NULL,
     UNIQUE (product_purl, version)
 );
 CREATE TABLE IF NOT EXISTS components (
-    pos INTEGER PRIMARY KEY AUTOINCREMENT,
-    key TEXT NOT NULL UNIQUE,
-    release_pos INTEGER NOT NULL REFERENCES releases (pos),
-    name TEXT NOT NULL,
-    uuid TEXT NOT NULL,
-    record TEXT NOT NULL
+    pos BIGINT PRIMARY KEY DEFAULT nextval('components_pos'),
+    key VARCHAR NOT NULL UNIQUE,
+    release_pos BIGINT NOT NULL,
+    name VARCHAR NOT NULL,
+    uuid VARCHAR NOT NULL,
+    record VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS components_by_name ON components (name, uuid);
 CREATE INDEX IF NOT EXISTS components_by_release ON components (release_pos, pos);
 CREATE TABLE IF NOT EXISTS sboms (
-    uuid TEXT PRIMARY KEY,
-    component_key TEXT NOT NULL,
-    media_type TEXT NOT NULL,
-    blob TEXT NOT NULL
+    uuid VARCHAR PRIMARY KEY,
+    component_key VARCHAR NOT NULL,
+    media_type VARCHAR NOT NULL,
+    blob VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);
+CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);
 CREATE TABLE IF NOT EXISTS entities (
-    uuid TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    product_purl TEXT NOT NULL,
-    version TEXT,
-    component_key TEXT
+    uuid VARCHAR PRIMARY KEY,
+    kind VARCHAR NOT NULL,
+    product_purl VARCHAR NOT NULL,
+    version VARCHAR,
+    component_key VARCHAR
 );
 CREATE INDEX IF NOT EXISTS entities_by_component ON entities (component_key);
 CREATE TABLE IF NOT EXISTS missing (
-    key TEXT PRIMARY KEY,
-    checked_at INTEGER NOT NULL
+    key VARCHAR PRIMARY KEY,
+    checked_at BIGINT NOT NULL
 );
 ";
-
-/// Created after any migration, because a database from before the blob store has no `blob` column.
-const BLOB_INDEX: &str = "CREATE INDEX IF NOT EXISTS sboms_by_blob ON sboms (blob);";
 
 /// The database and the SBOM blob store. Cheap to clone; one connection, serialised by a mutex. Use
 /// [`Store::call`] from async code.
@@ -110,15 +109,6 @@ fn decode_record(json: &str) -> Result<ComponentRecord> {
     serde_json::from_str(json).map_err(|e| StoreError::Decode(e.to_string()))
 }
 
-/// Inflate an SBOM stored inline by a version before the blob store (zlib).
-fn decompress(content: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(content)
-        .read_to_end(&mut out)
-        .map_err(|e| StoreError::Decode(e.to_string()))?;
-    Ok(out)
-}
-
 fn sql_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
@@ -126,9 +116,25 @@ fn sql_limit(limit: usize) -> i64 {
 /// Keyset cursor of a list ordered by `(name, uuid)`.
 pub type NameCursor = (String, String);
 
+/// `component` as it is to be stored: if it was stored before (a re-poll, a re-resolve), with the time
+/// it was first seen then, like its release, so its `createdDate` doesn't move.
+fn keep_first_seen(c: &Connection, component: &ComponentRecord) -> Result<ComponentRecord> {
+    let previous: Option<String> = c
+        .query_row(
+            "SELECT record FROM components WHERE key = $1",
+            params![component.key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut component = component.clone();
+    if let Some(previous) = previous {
+        component.first_seen = decode_record(&previous)?.first_seen;
+    }
+    Ok(component)
+}
+
 impl Store {
-    /// Open (or create) the database at `path`, with SBOM content under `sbom_dir`. A database
-    /// that still holds SBOM content inline is migrated to `sbom_dir` first.
+    /// Open (or create) the database at `path`, with SBOM content under `sbom_dir`.
     pub fn open(path: &Path, sbom_dir: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?, BlobStore::open(sbom_dir)?)
     }
@@ -138,18 +144,18 @@ impl Store {
         Self::init(Connection::open_in_memory()?, BlobStore::open(sbom_dir)?)
     }
 
-    fn init(mut conn: Connection, blobs: BlobStore) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    fn init(conn: Connection, blobs: BlobStore) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
-        migrate_inline_sboms(&mut conn, &blobs)?;
-        conn.execute_batch(BLOB_INDEX)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
         })
+    }
+
+    /// The SBOM blob store.
+    #[must_use]
+    pub fn blobs(&self) -> &BlobStore {
+        &self.blobs
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -175,43 +181,41 @@ impl Store {
     /// transaction. A component stored again under the same key replaces the old one, and SBOM
     /// files no artifact points at any more are deleted.
     ///
-    /// SBOMs are compressed and hashed before the database lock is taken. Their files are written
-    /// under the lock, before the commit, so a concurrent replacement can never delete a file a new
-    /// row is about to point at.
+    /// The SBOMs arrive staged on disk (see [`crate::blobs`]). They are moved into place under the
+    /// database lock, before the commit, so a concurrent replacement can never delete a file a new
+    /// row is about to point at; staged SBOMs no record names are discarded.
     pub fn save_component(
         &self,
         product_purl: &str,
         product_name: &str,
         component: &ComponentRecord,
-        contents: &[(Uuid, Vec<u8>)],
+        contents: Vec<(Uuid, StagedBlob)>,
     ) -> Result<()> {
-        let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
         let version = &component.version;
         let product_uuid = uuids::product(product_purl);
         let release_uuid = uuids::product_release(product_purl, version);
-        let prepared: Vec<(String, PreparedBlob)> = contents
-            .iter()
-            .map(|(uuid, content)| (uuid.to_string(), blobs::prepare(content)))
-            .collect();
+        let mut staged: HashMap<Uuid, StagedBlob> = contents.into_iter().collect();
         let blob_store = &self.blobs;
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute(
-                "INSERT INTO products (purl, name, uuid) VALUES (?1, ?2, ?3) ON CONFLICT (purl) DO NOTHING",
+                "INSERT INTO products (purl, name, uuid) VALUES ($1, $2, $3) ON CONFLICT (purl) DO NOTHING",
                 params![product_purl, product_name, product_uuid.to_string()],
             )?;
             tx.execute(
-                "INSERT INTO releases (product_purl, version, first_seen) VALUES (?1, ?2, ?3)
+                "INSERT INTO releases (product_purl, version, first_seen) VALUES ($1, $2, $3)
                  ON CONFLICT (product_purl, version) DO NOTHING",
                 params![product_purl, version, component.first_seen],
             )?;
             let release_pos: i64 = tx.query_row(
-                "SELECT pos FROM releases WHERE product_purl = ?1 AND version = ?2",
+                "SELECT pos FROM releases WHERE product_purl = $1 AND version = $2",
                 params![product_purl, version],
                 |r| r.get(0),
             )?;
+            let component = &keep_first_seen(&tx, component)?;
+            let record = serde_json::to_string(component).map_err(|e| StoreError::Decode(e.to_string()))?;
             tx.execute(
-                "INSERT INTO components (key, release_pos, name, uuid, record) VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO components (key, release_pos, name, uuid, record) VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (key) DO UPDATE SET name = excluded.name, record = excluded.record",
                 params![
                     component.key,
@@ -222,17 +226,17 @@ impl Store {
                 ],
             )?;
             let old_blobs: Vec<String> = tx
-                .prepare("SELECT blob FROM sboms WHERE component_key = ?1")?
+                .prepare("SELECT blob FROM sboms WHERE component_key = $1")?
                 .query_map(params![component.key], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            tx.execute("DELETE FROM sboms WHERE component_key = ?1", params![component.key])?;
+                .collect::<duckdb::Result<_>>()?;
+            tx.execute("DELETE FROM sboms WHERE component_key = $1", params![component.key])?;
             tx.execute(
-                "DELETE FROM entities WHERE component_key = ?1 AND kind = 'artifact'",
+                "DELETE FROM entities WHERE component_key = $1 AND kind = 'artifact'",
                 params![component.key],
             )?;
             {
                 let mut entity = tx.prepare(
-                    "INSERT INTO entities (uuid, kind, product_purl, version, component_key) VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO entities (uuid, kind, product_purl, version, component_key) VALUES ($1, $2, $3, $4, $5)
                      ON CONFLICT (uuid) DO NOTHING",
                 )?;
                 entity.execute(params![
@@ -262,14 +266,15 @@ impl Store {
                     ])?;
                 }
                 let mut sbom =
-                    tx.prepare("INSERT INTO sboms (uuid, component_key, media_type, blob) VALUES (?1, ?2, ?3, ?4)")?;
+                    tx.prepare("INSERT INTO sboms (uuid, component_key, media_type, blob) VALUES ($1, $2, $3, $4)")?;
                 for s in &component.sboms {
                     let uuid = s.uuid.to_string();
-                    let Some((_, blob)) = prepared.iter().find(|(u, _)| *u == uuid) else {
+                    let Some(blob) = staged.remove(&s.uuid) else {
                         return Err(StoreError::Decode(format!("no content for SBOM {}", s.path)));
                     };
-                    blob_store.write(blob)?;
-                    sbom.execute(params![uuid, component.key, s.media_type, blob.sha256])?;
+                    let sha256 = blob.sha256.clone();
+                    blob_store.persist(blob)?;
+                    sbom.execute(params![uuid, component.key, s.media_type, sha256])?;
                     entity.execute(params![
                         uuid,
                         EntityKind::Artifact.as_str(),
@@ -279,7 +284,7 @@ impl Store {
                     ])?;
                 }
             }
-            tx.execute("DELETE FROM missing WHERE key = ?1", params![component.key])?;
+            tx.execute("DELETE FROM missing WHERE key = $1", params![component.key])?;
             tx.commit()?;
             remove_unreferenced(c, blob_store, old_blobs);
             Ok(())
@@ -290,7 +295,7 @@ impl Store {
     pub fn mark_missing(&self, key: &str, at: Seconds) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO missing (key, checked_at) VALUES (?1, ?2)
+                "INSERT INTO missing (key, checked_at) VALUES ($1, $2)
                  ON CONFLICT (key) DO UPDATE SET checked_at = excluded.checked_at",
                 params![key, at],
             )?;
@@ -302,7 +307,7 @@ impl Store {
     pub fn missing_since(&self, key: &str, since: Seconds) -> Result<bool> {
         self.with(|c| {
             Ok(c.query_row(
-                "SELECT 1 FROM missing WHERE key = ?1 AND checked_at >= ?2",
+                "SELECT 1 FROM missing WHERE key = $1 AND checked_at >= $2",
                 params![key, since],
                 |_| Ok(()),
             )
@@ -315,7 +320,7 @@ impl Store {
     pub fn entity(&self, uuid: &Uuid) -> Result<Option<Entity>> {
         self.with(|c| {
             Ok(c.query_row(
-                "SELECT kind, product_purl, version, component_key FROM entities WHERE uuid = ?1",
+                "SELECT kind, product_purl, version, component_key FROM entities WHERE uuid = $1",
                 params![uuid.to_string()],
                 |r| {
                     let kind = match r.get::<_, String>(0)?.as_str() {
@@ -341,7 +346,7 @@ impl Store {
     pub fn product_name(&self, purl: &str) -> Result<Option<String>> {
         self.with(|c| {
             Ok(
-                c.query_row("SELECT name FROM products WHERE purl = ?1", params![purl], |r| r.get(0))
+                c.query_row("SELECT name FROM products WHERE purl = $1", params![purl], |r| r.get(0))
                     .optional()?,
             )
         })
@@ -351,7 +356,7 @@ impl Store {
         let head = c
             .query_row(
                 "SELECT r.product_purl, p.name, r.version, r.first_seen FROM releases r
-                 JOIN products p ON p.purl = r.product_purl WHERE r.pos = ?1",
+                 JOIN products p ON p.purl = r.product_purl WHERE r.pos = $1",
                 params![pos],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -359,7 +364,7 @@ impl Store {
         let Some((product_purl, product_name, version, first_seen)) = head else {
             return Ok(None);
         };
-        let mut stmt = c.prepare_cached("SELECT record FROM components WHERE release_pos = ?1 ORDER BY pos")?;
+        let mut stmt = c.prepare_cached("SELECT record FROM components WHERE release_pos = $1 ORDER BY pos")?;
         let components = stmt
             .query_map(params![pos], |r| r.get::<_, String>(0))?
             .map(|json| decode_record(&json?))
@@ -378,7 +383,7 @@ impl Store {
         self.with(|c| {
             let pos: Option<i64> = c
                 .query_row(
-                    "SELECT pos FROM releases WHERE product_purl = ?1 AND version = ?2",
+                    "SELECT pos FROM releases WHERE product_purl = $1 AND version = $2",
                     params![product_purl, version],
                     |r| r.get(0),
                 )
@@ -394,7 +399,7 @@ impl Store {
     pub fn release_of_component(&self, key: &str) -> Result<Option<ReleaseRecord>> {
         self.with(|c| {
             let pos: Option<i64> = c
-                .query_row("SELECT release_pos FROM components WHERE key = ?1", params![key], |r| {
+                .query_row("SELECT release_pos FROM components WHERE key = $1", params![key], |r| {
                     r.get(0)
                 })
                 .optional()?;
@@ -409,9 +414,9 @@ impl Store {
     pub fn releases_of(&self, product_purl: &str) -> Result<Vec<ReleaseRecord>> {
         self.with(|c| {
             let positions: Vec<i64> = c
-                .prepare_cached("SELECT pos FROM releases WHERE product_purl = ?1 ORDER BY pos")?
+                .prepare_cached("SELECT pos FROM releases WHERE product_purl = $1 ORDER BY pos")?
                 .query_map(params![product_purl], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                .collect::<duckdb::Result<_>>()?;
             positions
                 .into_iter()
                 .filter_map(|pos| Self::release_at(c, pos).transpose())
@@ -422,32 +427,32 @@ impl Store {
     /// A page of products by `(name, uuid)`: `(purl, name)` pairs after `after`.
     pub fn products_page(&self, after: Option<&NameCursor>, limit: usize, desc: bool) -> Result<Vec<(String, String)>> {
         let sql = if desc {
-            "SELECT purl, name, uuid FROM products WHERE ?1 IS NULL OR (name, uuid) < (?1, ?2)
-             ORDER BY name DESC, uuid DESC LIMIT ?3"
+            "SELECT purl, name, uuid FROM products WHERE $1 IS NULL OR (name, uuid) < ($1, $2)
+             ORDER BY name DESC, uuid DESC LIMIT $3"
         } else {
-            "SELECT purl, name, uuid FROM products WHERE ?1 IS NULL OR (name, uuid) > (?1, ?2)
-             ORDER BY name, uuid LIMIT ?3"
+            "SELECT purl, name, uuid FROM products WHERE $1 IS NULL OR (name, uuid) > ($1, $2)
+             ORDER BY name, uuid LIMIT $3"
         };
         self.with(|c| {
             let (name, uuid) = after.map_or((None, None), |(n, u)| (Some(n.as_str()), Some(u.as_str())));
             Ok(c.prepare_cached(sql)?
                 .query_map(params![name, uuid, sql_limit(limit)], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<duckdb::Result<_>>()?)
         })
     }
 
     /// A page of releases in catalog (`createdDate`) order: `(pos, release)` after position `after`.
     pub fn releases_page(&self, after: Option<i64>, limit: usize, desc: bool) -> Result<Vec<(i64, ReleaseRecord)>> {
         let sql = if desc {
-            "SELECT pos FROM releases WHERE ?1 IS NULL OR pos < ?1 ORDER BY pos DESC LIMIT ?2"
+            "SELECT pos FROM releases WHERE $1 IS NULL OR pos < $1 ORDER BY pos DESC LIMIT $2"
         } else {
-            "SELECT pos FROM releases WHERE ?1 IS NULL OR pos > ?1 ORDER BY pos LIMIT ?2"
+            "SELECT pos FROM releases WHERE $1 IS NULL OR pos > $1 ORDER BY pos LIMIT $2"
         };
         self.with(|c| {
             let positions: Vec<i64> = c
                 .prepare_cached(sql)?
                 .query_map(params![after, sql_limit(limit)], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                .collect::<duckdb::Result<_>>()?;
             positions
                 .into_iter()
                 .filter_map(|pos| Self::release_at(c, pos).map(|r| r.map(|r| (pos, r))).transpose())
@@ -455,7 +460,7 @@ impl Store {
         })
     }
 
-    fn components_query(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<(i64, ComponentRecord)>> {
+    fn components_query(&self, sql: &str, args: impl duckdb::Params) -> Result<Vec<(i64, ComponentRecord)>> {
         self.with(|c| {
             c.prepare_cached(sql)?
                 .query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
@@ -475,11 +480,11 @@ impl Store {
         desc: bool,
     ) -> Result<Vec<ComponentRecord>> {
         let sql = if desc {
-            "SELECT pos, record FROM components WHERE ?1 IS NULL OR (name, uuid) < (?1, ?2)
-             ORDER BY name DESC, uuid DESC LIMIT ?3"
+            "SELECT pos, record FROM components WHERE $1 IS NULL OR (name, uuid) < ($1, $2)
+             ORDER BY name DESC, uuid DESC LIMIT $3"
         } else {
-            "SELECT pos, record FROM components WHERE ?1 IS NULL OR (name, uuid) > (?1, ?2)
-             ORDER BY name, uuid LIMIT ?3"
+            "SELECT pos, record FROM components WHERE $1 IS NULL OR (name, uuid) > ($1, $2)
+             ORDER BY name, uuid LIMIT $3"
         };
         let (name, uuid) = after.map_or((None, None), |(n, u)| (Some(n.clone()), Some(u.clone())));
         Ok(self
@@ -497,33 +502,25 @@ impl Store {
         desc: bool,
     ) -> Result<Vec<(i64, ComponentRecord)>> {
         let sql = if desc {
-            "SELECT pos, record FROM components WHERE ?1 IS NULL OR pos < ?1 ORDER BY pos DESC LIMIT ?2"
+            "SELECT pos, record FROM components WHERE $1 IS NULL OR pos < $1 ORDER BY pos DESC LIMIT $2"
         } else {
-            "SELECT pos, record FROM components WHERE ?1 IS NULL OR pos > ?1 ORDER BY pos LIMIT ?2"
+            "SELECT pos, record FROM components WHERE $1 IS NULL OR pos > $1 ORDER BY pos LIMIT $2"
         };
         self.components_query(sql, params![after, sql_limit(limit)])
     }
 
-    /// An SBOM's content and media type. The file is read after the database lock is released.
-    pub fn sbom_content(&self, uuid: &Uuid) -> Result<Option<(Vec<u8>, String)>> {
-        let row: Option<(String, String)> = self.with(|c| {
+    /// Where an SBOM's content is: its digest in [`Store::blobs`], and its media type. The content
+    /// itself is never read through the database; stream it with
+    /// [`BlobStore::open_verified`](crate::blobs::BlobStore::open_verified).
+    pub fn sbom_blob(&self, uuid: &Uuid) -> Result<Option<(String, String)>> {
+        self.with(|c| {
             Ok(c.query_row(
-                "SELECT blob, media_type FROM sboms WHERE uuid = ?1",
+                "SELECT blob, media_type FROM sboms WHERE uuid = $1",
                 params![uuid.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
-        })?;
-        let Some((sha256, media_type)) = row else {
-            return Ok(None);
-        };
-        let content = self.blobs.read(&sha256)?.ok_or_else(|| {
-            StoreError::Decode(format!(
-                "SBOM {uuid}: blob {sha256} is missing from {}",
-                self.blobs.root().display()
-            ))
-        })?;
-        Ok(Some((content, media_type)))
+        })
     }
 }
 
@@ -534,7 +531,7 @@ fn remove_unreferenced(c: &Connection, blobs: &BlobStore, candidates: Vec<String
     let unique: HashSet<String> = candidates.into_iter().collect();
     for sha256 in unique {
         let referenced = c
-            .query_row("SELECT 1 FROM sboms WHERE blob = ?1 LIMIT 1", params![sha256], |_| {
+            .query_row("SELECT 1 FROM sboms WHERE blob = $1 LIMIT 1", params![sha256], |_| {
                 Ok(())
             })
             .optional();
@@ -550,59 +547,33 @@ fn remove_unreferenced(c: &Connection, blobs: &BlobStore, candidates: Vec<String
     }
 }
 
-/// Move SBOM content stored inline by earlier versions (a zlib `content` column) into `blobs`, in
-/// one transaction, then reclaim the space. Does nothing on a database without that column.
-fn migrate_inline_sboms(conn: &mut Connection, blobs: &BlobStore) -> Result<()> {
-    let inline = conn
-        .prepare("SELECT 1 FROM pragma_table_info('sboms') WHERE name = 'content'")?
-        .exists([])?;
-    if !inline {
-        return Ok(());
-    }
-    let tx = conn.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE sboms_migrated (
-            uuid TEXT PRIMARY KEY,
-            component_key TEXT NOT NULL,
-            media_type TEXT NOT NULL,
-            blob TEXT NOT NULL
-        );",
-    )?;
-    let mut moved = 0_u64;
-    {
-        let mut read = tx.prepare("SELECT uuid, component_key, media_type, content FROM sboms")?;
-        let mut insert =
-            tx.prepare("INSERT INTO sboms_migrated (uuid, component_key, media_type, blob) VALUES (?1, ?2, ?3, ?4)")?;
-        let mut rows = read.query([])?;
-        while let Some(r) = rows.next()? {
-            let compressed: Vec<u8> = r.get(3)?;
-            let blob = blobs::prepare(&decompress(&compressed)?);
-            blobs.write(&blob)?;
-            insert.execute(params![
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                blob.sha256
-            ])?;
-            moved += 1;
-        }
-    }
-    tx.execute_batch(
-        "DROP TABLE sboms;
-         ALTER TABLE sboms_migrated RENAME TO sboms;
-         CREATE INDEX IF NOT EXISTS sboms_by_component ON sboms (component_key);",
-    )?;
-    tx.commit()?;
-    // Give the space the inline content used back to the file system.
-    conn.execute_batch("VACUUM")?;
-    tracing::info!(sboms = moved, dir = %blobs.root().display(), "moved SBOM content out of the database");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::*;
+    use crate::blobs::digest;
     use crate::models::{SbomRecord, Source};
+
+    fn stage(store: &Store, contents: &[(Uuid, Vec<u8>)]) -> Vec<(Uuid, StagedBlob)> {
+        contents
+            .iter()
+            .map(|(uuid, content)| (*uuid, store.blobs().stage(content).unwrap()))
+            .collect()
+    }
+
+    fn read(store: &Store, uuid: &Uuid) -> Option<(Vec<u8>, String)> {
+        let (sha256, media_type) = store.sbom_blob(uuid).unwrap()?;
+        let mut content = Vec::new();
+        store
+            .blobs()
+            .open_verified(&sha256)
+            .unwrap()
+            .expect("a referenced blob is stored")
+            .read_to_end(&mut content)
+            .unwrap();
+        Some((content, media_type))
+    }
 
     pub(crate) fn component(
         key: &str,
@@ -649,7 +620,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::in_memory(dir.path()).unwrap();
         let (c, contents) = component("k1", "app-1.0.jar", "1.0", 2);
-        store.save_component("pkg:maven/g/app", "g:app", &c, &contents).unwrap();
+        store
+            .save_component("pkg:maven/g/app", "g:app", &c, stage(&store, &contents))
+            .unwrap();
 
         let release = store.release("pkg:maven/g/app", "1.0").unwrap().unwrap();
         assert_eq!(release.product_name, "g:app");
@@ -662,20 +635,31 @@ mod tests {
             .unwrap();
         assert_eq!(entity.kind, EntityKind::Artifact);
         assert_eq!(entity.component_key.as_deref(), Some("k1"));
-        let (content, media_type) = store.sbom_content(&c.sboms[1].uuid).unwrap().unwrap();
+        let (content, media_type) = read(&store, &c.sboms[1].uuid).unwrap();
         assert_eq!(content, contents[1].1);
         assert_eq!(media_type, "application/vnd.cyclonedx+json");
 
         // Saved again with fewer SBOMs: the dropped one is gone.
         let (c2, contents2) = component("k1", "app-1.0.jar", "1.0", 1);
         store
-            .save_component("pkg:maven/g/app", "g:app", &c2, &contents2)
+            .save_component("pkg:maven/g/app", "g:app", &c2, stage(&store, &contents2))
             .unwrap();
-        assert!(store.sbom_content(&c.sboms[1].uuid).unwrap().is_none());
+        assert!(read(&store, &c.sboms[1].uuid).is_none());
         assert!(store.entity(&c.sboms[1].uuid).unwrap().is_none());
         // Its file is deleted; the one still referenced stays.
-        assert!(!store.blobs.contains(&blobs::digest(&contents[1].1)).unwrap());
-        assert!(store.blobs.contains(&blobs::digest(&contents2[0].1)).unwrap());
+        assert!(!store.blobs.contains(&digest(&contents[1].1)).unwrap());
+        assert!(store.blobs.contains(&digest(&contents2[0].1)).unwrap());
+        // Stored again later: still first seen when it was first stored.
+        let mut c3 = c2.clone();
+        c3.first_seen = 999;
+        let (_, contents3) = component("k1", "app-1.0.jar", "1.0", 1);
+        store
+            .save_component("pkg:maven/g/app", "g:app", &c3, stage(&store, &contents3))
+            .unwrap();
+        assert_eq!(
+            store.release_of_component("k1").unwrap().unwrap().components[0].first_seen,
+            200
+        );
         assert_eq!(
             store
                 .release("pkg:maven/g/app", "1.0")
@@ -695,72 +679,28 @@ mod tests {
         let (a, contents_a) = component("ka", "a-1.0.jar", "1.0", 1);
         let (b, contents_b) = component("kb", "b-1.0.jar", "1.0", 1);
         assert_eq!(contents_a[0].1, contents_b[0].1);
-        store.save_component("pkg:maven/g/a", "g:a", &a, &contents_a).unwrap();
-        store.save_component("pkg:maven/g/b", "g:b", &b, &contents_b).unwrap();
-        let sha = blobs::digest(&contents_a[0].1);
+        store
+            .save_component("pkg:maven/g/a", "g:a", &a, stage(&store, &contents_a))
+            .unwrap();
+        store
+            .save_component("pkg:maven/g/b", "g:b", &b, stage(&store, &contents_b))
+            .unwrap();
+        let sha = digest(&contents_a[0].1);
 
         // Replacing one with no SBOMs keeps the file, which the other still uses.
         let (a_empty, a_none) = component("ka", "a-1.0.jar", "1.0", 0);
-        store.save_component("pkg:maven/g/a", "g:a", &a_empty, &a_none).unwrap();
+        store
+            .save_component("pkg:maven/g/a", "g:a", &a_empty, stage(&store, &a_none))
+            .unwrap();
         assert!(store.blobs.contains(&sha).unwrap());
-        assert_eq!(
-            store.sbom_content(&b.sboms[0].uuid).unwrap().unwrap().0,
-            contents_b[0].1
-        );
+        assert_eq!(read(&store, &b.sboms[0].uuid).unwrap().0, contents_b[0].1);
 
         // Once nothing points at it, it goes.
         let (b2, contents_b2) = component("kb", "b-1.0.jar", "1.0", 0);
-        store.save_component("pkg:maven/g/b", "g:b", &b2, &contents_b2).unwrap();
+        store
+            .save_component("pkg:maven/g/b", "g:b", &b2, stage(&store, &contents_b2))
+            .unwrap();
         assert!(!store.blobs.contains(&sha).unwrap());
-    }
-
-    #[test]
-    fn migrates_inline_content_to_disk() {
-        use std::io::Write as _;
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("db");
-        let content = br#"{"bomFormat":"CycloneDX","old":true}"#;
-        {
-            // The sboms table as earlier versions created it.
-            let c = Connection::open(&db).unwrap();
-            c.execute_batch(
-                "CREATE TABLE sboms (uuid TEXT PRIMARY KEY, component_key TEXT NOT NULL,
-                 media_type TEXT NOT NULL, content BLOB NOT NULL);
-                 CREATE INDEX sboms_by_component ON sboms (component_key);",
-            )
-            .unwrap();
-            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            z.write_all(content).unwrap();
-            c.execute(
-                "INSERT INTO sboms VALUES (?1, 'k', 'application/vnd.cyclonedx+json', ?2)",
-                params![Uuid::nil().to_string(), z.finish().unwrap()],
-            )
-            .unwrap();
-        }
-        let sbom_dir = dir.path().join("sboms");
-        let store = Store::open(&db, &sbom_dir).unwrap();
-        let (read, media_type) = store.sbom_content(&Uuid::nil()).unwrap().unwrap();
-        assert_eq!(read, content);
-        assert_eq!(media_type, "application/vnd.cyclonedx+json");
-        assert!(store.blobs.contains(&blobs::digest(content)).unwrap());
-        let inline: bool = store
-            .with(|c| {
-                Ok(
-                    c.prepare("SELECT 1 FROM pragma_table_info('sboms') WHERE name = 'content'")?
-                        .exists([])?,
-                )
-            })
-            .unwrap();
-        assert!(!inline);
-        drop(store);
-        // Opening again is a no-op.
-        assert!(
-            Store::open(&db, &sbom_dir)
-                .unwrap()
-                .sbom_content(&Uuid::nil())
-                .unwrap()
-                .is_some()
-        );
     }
 
     #[test]
@@ -770,7 +710,12 @@ mod tests {
         for (i, name) in ["b", "a", "c"].iter().enumerate() {
             let (c, contents) = component(&format!("k{i}"), &format!("{name}.jar"), "1.0", 0);
             store
-                .save_component(&format!("pkg:maven/g/{name}"), &format!("g:{name}"), &c, &contents)
+                .save_component(
+                    &format!("pkg:maven/g/{name}"),
+                    &format!("g:{name}"),
+                    &c,
+                    stage(&store, &contents),
+                )
                 .unwrap();
         }
         let names = |rows: Vec<(String, String)>| rows.into_iter().map(|(_, n)| n).collect::<Vec<_>>();
