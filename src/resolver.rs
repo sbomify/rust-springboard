@@ -138,6 +138,8 @@ struct SignatureContext {
     key_recheck: Duration,
     /// The repository's credential: jars, POMs and their `.asc` live there.
     auth: Option<crate::maven::RepoAuth>,
+    /// Signing keys trusted per groupId.
+    trusted: signatures::TrustedKeys,
 }
 
 /// Resolves releases on demand, runs the work queue, and polls actuator targets. Cheap to clone.
@@ -185,6 +187,7 @@ impl Resolver {
                     max_archive_bytes: settings.max_archive_bytes,
                     key_recheck: settings.key_recheck_interval,
                     auth: repo_auth,
+                    trusted: settings.trusted_keys.clone(),
                 }
             }),
         }))
@@ -436,6 +439,8 @@ impl Resolver {
                     resolved.component.signature = Some(SignatureRecord {
                         jar: SignatureStatus::Disabled,
                         pom: None,
+                        files: std::collections::BTreeMap::new(),
+                        trust: None,
                         checked_at: now(),
                     });
                 }
@@ -530,10 +535,34 @@ impl Resolver {
             ),
             None => None,
         };
+        // The Gradle module metadata, sources and javadoc published beside a main archive: recorded
+        // only when they have a `.asc` (without one, a missing file and an unsigned one look alike).
+        let mut files = std::collections::BTreeMap::new();
+        if coords.classifier.is_none() {
+            for (name, suffix) in signatures::OTHER_FILES {
+                let Some(file_url) = signatures::sibling_url(coords, &url, suffix) else {
+                    continue;
+                };
+                let max = (suffix != ".module").then_some(ctx.max_archive_bytes);
+                let (status, _) = self
+                    .signature_of(ctx, &file_url, max)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if status != SignatureStatus::NotAvailable {
+                    files.insert(name.to_owned(), status.name().to_owned());
+                }
+            }
+        }
+        let trust = match &jar {
+            SignatureStatus::Verified { fingerprint, .. } => ctx.trusted.trust(&coords.group, fingerprint),
+            _ => None,
+        };
         tracing::info!(archive = %coords, status = jar.name(), pom = pom.as_deref().unwrap_or("-"), "signature checked");
         let record = SignatureRecord {
             jar,
             pom,
+            files,
+            trust,
             checked_at: now(),
         };
         self.0
@@ -704,6 +733,8 @@ impl Resolver {
                         fingerprint: Some(fingerprint),
                     },
                     pom: None,
+                    files: std::collections::BTreeMap::new(),
+                    trust: None,
                     checked_at: now(),
                 };
                 self.0

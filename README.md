@@ -130,6 +130,18 @@ Maven Central requires an OpenPGP signature beside every file it publishes (`<fi
 
 **What `verified` does and doesn't mean.** It means the jar was signed by *that* key. It does **not** mean the key belongs to the project or its developers: nothing ties a Maven groupId to an OpenPGP key, and anyone can upload a key to a keyserver with any name in it. Treat the fingerprint as something to compare against a key you already trust.
 
+**Trusted keys.** To make that comparison part of the check, list the keys you trust per groupId in a TOML file and point `SPRINGBOARD_TRUSTED_KEYS` at it:
+
+```toml
+[[group]]
+prefix = "org.springframework"          # this groupId and every groupId under it
+fingerprints = ["<40 or 64 hex digits>"]
+```
+
+A verified jar whose groupId has a list then carries `trust: trusted` or `trust: untrusted`, and the page flags it. The most specific prefix decides. Groups not on the list get no `trust`.
+
+**Other files.** For a main archive, the Gradle module metadata (`.module`) and the `-sources` and `-javadoc` jars are checked too, when they have a `.asc`. Their statuses are under `files` (`module`, `sources`, `javadoc`). The jar's `.pom` is under `pom`.
+
 - **Off the lookup path.** A signature covers every byte of the jar, which is far more traffic than the range reads used for SBOMs. So it is checked by a job queued after the SBOMs are stored, at the lowest priority (10), behind every other kind of work. The jar is streamed through the verifier, never held in memory or written to disk, and capped at `SPRINGBOARD_MAX_ARCHIVE_BYTES`.
 - **Keys.** Keys are fetched by the signature's issuer fingerprint (or key ID, for older signatures) from the keyserver's VKS API, `keys.openpgp.org` by default. They are cached in DuckDB, at most 1 MiB each. Every `SPRINGBOARD_KEY_RECHECK_SECONDS`, a key that signed a verified jar is fetched again. If it has been revoked since, those jars become `failed`.
 - **Where it shows.** The TEA distribution's `signatureUrl` points at the `.asc` whenever one exists. The full result is at `GET /signature?purl=pkg:maven/<group>/<artifact>@<version>`, a non-TEA endpoint like pypi-tea's `/attestation`. It reads `pending` until the check has run.
@@ -183,6 +195,7 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_SIGNATURE_VERIFICATION` | `true` | Verify the OpenPGP signatures (`.asc`) of stored jars and POMs |
 | `SPRINGBOARD_KEYSERVER_URL` | `https://keys.openpgp.org/` | Keyserver (VKS API) signing keys are fetched from |
 | `SPRINGBOARD_KEY_RECHECK_SECONDS` | `604800` | How often a signing key is fetched again, to notice a revocation |
+| `SPRINGBOARD_TRUSTED_KEYS` | unset | TOML file of signing keys trusted per groupId prefix |
 | `SPRINGBOARD_OSV_SCANNER_PATH` | `osv-scanner` | osv-scanner v2 binary; empty turns vulnerability scanning off |
 | `SPRINGBOARD_OSV_BATCH_SIZE` | `50` | SBOMs per osv-scanner run |
 | `SPRINGBOARD_OSV_TIMEOUT_SECONDS` | `120` | Longest one run over a batch may take |

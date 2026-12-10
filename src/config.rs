@@ -43,6 +43,8 @@ pub struct Settings {
     pub bind: SocketAddr,
     /// Maven repository to read jars from; `None` (an empty variable) turns Maven lookups off.
     pub maven_repository_url: Option<Url>,
+    /// Signing keys trusted per groupId (`SPRINGBOARD_TRUSTED_KEYS`, a TOML file); empty when unset.
+    pub trusted_keys: crate::signatures::TrustedKeys,
     /// Credential for the Maven repository (a private Nexus or Artifactory), sent only to URLs under
     /// it.
     pub maven_credential: Option<crate::maven::Credential>,
@@ -108,6 +110,7 @@ impl Default for Settings {
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
             maven_repository_url: Some(Url::parse("https://repo1.maven.org/maven2/").expect("valid URL")),
             maven_credential: None,
+            trusted_keys: crate::signatures::TrustedKeys::default(),
             resolve_wait: Duration::from_secs(20),
             max_pending_lookups: 500,
             worker_concurrency: 16,
@@ -292,6 +295,11 @@ impl Settings {
         count("OSV_BATCH_SIZE", &mut s.osv_batch_size)?;
         if let Some((name, v)) = get("MAX_ARCHIVE_BYTES") {
             s.max_archive_bytes = v.parse().map_err(|e| invalid(&name, e))?;
+        }
+        if let Some((name, v)) = get("TRUSTED_KEYS").filter(|(_, v)| !v.trim().is_empty()) {
+            let text = std::fs::read_to_string(v.trim()).map_err(|e| invalid(&name, format!("{v}: {e}")))?;
+            s.trusted_keys =
+                crate::signatures::TrustedKeys::parse(&text).map_err(|e| invalid(&name, format!("{v}: {e}")))?;
         }
         if let Some((_, v)) = get("ACTUATOR_TARGETS") {
             s.actuator_targets = (!v.trim().is_empty()).then(|| PathBuf::from(v));

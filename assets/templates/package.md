@@ -22,9 +22,15 @@ The Spring Boot application {{ name }} {{ version }} ships {{ sbom_count }} SBOM
 
 {% if component.signature and component.signature.status == "verified" %}
 OpenPGP signature verified: signed by key `{{ component.signature.fingerprint }}`{% if component.signature.user_ids %} ({{ component.signature.user_ids | join(", ") | md(200) }}){% endif %}. This says which key signed the jar, not that the key belongs to the project.
+{%- if component.signature.trust == "trusted" %} The key is on the trusted list for this groupId.{% elif component.signature.trust == "untrusted" %} This groupId has a trusted-key list, and the key is **not** on it.{% endif %}
+
 
 {% elif component.signature and component.signature.status == "failed" %}
 OpenPGP signature failed verification{% if component.signature.reason %}: {{ component.signature.reason | md(300) }}{% endif %}.
+
+{% endif %}
+{% if component.signature and component.signature.files %}
+Other signed files: {% for name, status in component.signature.files | items %}{{ name }} {{ status }}{% if not loop.last %}, {% endif %}{% endfor %}.
 
 {% endif %}
 {% for sbom in component.sboms %}

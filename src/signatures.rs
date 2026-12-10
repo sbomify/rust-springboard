@@ -91,6 +91,100 @@ impl SignatureStatus {
     }
 }
 
+/// Whether a verified key is on the trusted list of the artifact's groupId
+/// (`SPRINGBOARD_TRUSTED_KEYS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// The signing key is on the list.
+    Trusted,
+    /// The groupId has a list and the signing key is not on it.
+    Untrusted,
+}
+
+/// Signing keys trusted per groupId prefix, from a TOML file:
+///
+/// ```toml
+/// [[group]]
+/// prefix = "org.springframework"   # the groupId, and every groupId under it
+/// fingerprints = ["9E2A0F7C..."]   # primary-key fingerprints, hex
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedKeys(Vec<(String, Vec<String>)>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedFile {
+    #[serde(default)]
+    group: Vec<TrustedGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedGroup {
+    prefix: String,
+    fingerprints: Vec<String>,
+}
+
+impl TrustedKeys {
+    /// Parse a trusted-keys file.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file: TrustedFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut groups = Vec::new();
+        for g in file.group {
+            if g.prefix.is_empty() || !g.prefix.split('.').all(|p| !p.is_empty()) {
+                return Err(format!("group prefix {:?} is not a groupId", g.prefix));
+            }
+            let mut fps = Vec::new();
+            for fp in g.fingerprints {
+                let fp: String = fp
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                if !matches!(fp.len(), 40 | 64) || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("{fp:?} is not a v4 or v6 key fingerprint"));
+                }
+                fps.push(fp);
+            }
+            groups.push((g.prefix, fps));
+        }
+        // Longest prefix first, so the most specific group decides.
+        groups.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        Ok(Self(groups))
+    }
+
+    /// Whether this has any group.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The trust of `fingerprint` for `group_id`: `None` when no prefix covers the groupId.
+    #[must_use]
+    pub fn trust(&self, group_id: &str, fingerprint: &str) -> Option<Trust> {
+        let (_, fps) = self.0.iter().find(|(prefix, _)| {
+            group_id == prefix
+                || group_id
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|r| r.starts_with('.'))
+        })?;
+        Some(if fps.iter().any(|f| f.eq_ignore_ascii_case(fingerprint)) {
+            Trust::Trusted
+        } else {
+            Trust::Untrusted
+        })
+    }
+}
+
+/// The files published beside a main archive whose signatures are checked too, by name: the
+/// Gradle module metadata, and the sources and javadoc jars.
+pub const OTHER_FILES: [(&str, &str); 3] = [
+    ("module", ".module"),
+    ("sources", "-sources.jar"),
+    ("javadoc", "-javadoc.jar"),
+];
+
 /// The signature check of a jar, and of its `.pom`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureRecord {
@@ -100,6 +194,14 @@ pub struct SignatureRecord {
     /// The `.pom`'s, by status name (`verified`, `not_available`, `unknown_key`, `failed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pom: Option<String>,
+    /// The other files published beside a main archive that have a `.asc` ([`OTHER_FILES`]), by
+    /// name, with their status names.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub files: std::collections::BTreeMap<String, String>,
+    /// Whether the jar's (verified) signing key is on its groupId's trusted list; absent when the
+    /// groupId has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
     /// When it was checked.
     pub checked_at: Seconds,
 }
@@ -448,9 +550,16 @@ pub async fn fetch_small(
 /// The URL of a jar's `.pom`: the same directory, `<artifactId>-<version>.pom`.
 #[must_use]
 pub fn pom_url(coords: &crate::purl::MavenCoordinates, jar_url: &str) -> Option<String> {
-    let version = coords.version.as_ref()?;
-    let dir = &jar_url[..jar_url.rfind('/')?];
-    Some(format!("{dir}/{}-{version}.pom", coords.artifact))
+    sibling_url(coords, jar_url, ".pom")
+}
+
+/// The URL of a file published beside the archive at `jar_url`: its stem (without classifier and
+/// extension, so a snapshot build keeps its timestamp) plus `suffix`.
+#[must_use]
+pub fn sibling_url(coords: &crate::purl::MavenCoordinates, jar_url: &str, suffix: &str) -> Option<String> {
+    let classifier = coords.classifier.as_ref().map(|c| format!("-{c}")).unwrap_or_default();
+    let stem = jar_url.strip_suffix(&format!("{classifier}.{}", coords.packaging))?;
+    Some(format!("{stem}{suffix}"))
 }
 
 #[cfg(test)]
@@ -468,6 +577,53 @@ mod tests {
     }
 
     #[test]
+    fn trusted_keys() {
+        let keys = TrustedKeys::parse(
+            r#"
+[[group]]
+prefix = "org.example"
+fingerprints = ["aaaa aaaa aaaa aaaa aaaa  aaaa aaaa aaaa aaaa aaaa"]
+[[group]]
+prefix = "org.example.special"
+fingerprints = ["BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]
+"#,
+        )
+        .unwrap();
+        let a = "A".repeat(40);
+        let b = "B".repeat(40);
+        assert_eq!(keys.trust("org.example", &a), Some(Trust::Trusted));
+        assert_eq!(keys.trust("org.example.app", &a), Some(Trust::Trusted));
+        assert_eq!(keys.trust("org.example.app", &b), Some(Trust::Untrusted));
+        // The most specific prefix decides.
+        assert_eq!(keys.trust("org.example.special.x", &b), Some(Trust::Trusted));
+        assert_eq!(keys.trust("org.example.special", &a), Some(Trust::Untrusted));
+        assert_eq!(keys.trust("org.examples", &a), None);
+        assert_eq!(keys.trust("com.other", &a), None);
+        assert!(TrustedKeys::parse("[[group]]\nprefix = \"x\"\nfingerprints = [\"zz\"]").is_err());
+        assert!(TrustedKeys::parse("[[group]]\nprefix = \"a..b\"\nfingerprints = []").is_err());
+        assert!(TrustedKeys::default().is_empty());
+    }
+
+    #[test]
+    fn sibling_urls() {
+        let c = crate::purl::MavenCoordinates::parse("pkg:maven/g/a@1.0-SNAPSHOT").unwrap();
+        let url = "https://r.example.com/g/a/1.0-SNAPSHOT/a-1.0-20260101.000000-2.jar";
+        assert_eq!(
+            pom_url(&c, url).as_deref(),
+            Some("https://r.example.com/g/a/1.0-SNAPSHOT/a-1.0-20260101.000000-2.pom")
+        );
+        assert_eq!(
+            sibling_url(&c, url, "-sources.jar").as_deref(),
+            Some("https://r.example.com/g/a/1.0-SNAPSHOT/a-1.0-20260101.000000-2-sources.jar")
+        );
+        let exec = crate::purl::MavenCoordinates::parse("pkg:maven/g/a@1.0?classifier=exec").unwrap();
+        assert_eq!(
+            pom_url(&exec, "https://r.example.com/g/a/1.0/a-1.0-exec.jar").as_deref(),
+            Some("https://r.example.com/g/a/1.0/a-1.0.pom")
+        );
+    }
+
+    #[test]
     fn statuses_serialise_flat() {
         let record = SignatureRecord {
             jar: SignatureStatus::Verified {
@@ -476,6 +632,8 @@ mod tests {
                 signed_at: Some(5),
             },
             pom: Some("verified".into()),
+            files: std::collections::BTreeMap::new(),
+            trust: None,
             checked_at: 9,
         };
         let json = serde_json::to_value(&record).unwrap();

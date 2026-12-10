@@ -324,7 +324,12 @@ fn signature_json(component: &ComponentRecord) -> Value {
     let Some(record) = &component.signature else {
         return Value::Null;
     };
-    let mut v = json!({"status": record.jar.name(), "pom": record.pom});
+    let mut v = json!({
+        "status": record.jar.name(),
+        "pom": record.pom,
+        "files": record.files,
+        "trust": record.trust,
+    });
     match &record.jar {
         SignatureStatus::Verified {
             fingerprint, user_ids, ..
