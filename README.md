@@ -234,11 +234,12 @@ Actuator URLs are never published: an actuator component has no distribution.
 
 ### Work queue
 
-All upstream work on jars runs from a `jobs` table in DuckDB, inside the server process. Because the queue is in the database, a crash or restart doesn't lose work: jobs that were running are picked up again as soon as the server starts.
+All upstream work on jars and actuator targets runs from a `jobs` table in DuckDB, inside the server process. Because the queue is in the database, a crash or restart doesn't lose work: jobs that were running are picked up again as soon as the server starts.
 
 | Priority | Work |
 |---|---|
 | `0` interactive | A lookup of a release that isn't stored. Someone is waiting for it |
+| `3` actuator | A scheduled poll of an actuator target, every `SPRINGBOARD_ACTUATOR_POLL_SECONDS` |
 | `5` backfill | Archives or products an operator queued with `rusty-springboard queue backfill` |
 | `9` refresh | The scheduled check for new versions, or `rusty-springboard queue refresh` |
 | `10` signature | Verifying a stored jar's OpenPGP signature ([Signature verification](#signature-verification)) |

@@ -22,7 +22,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::config::{ActuatorTarget, Settings};
 use crate::ingest::{self, IngestError, Resolved};
-use crate::jobs::{self, Job, JobKind, NewJob};
+use crate::jobs::{self, Job, JobKind, NewJob, Subject};
 use crate::maven::{FetchError, MavenRepository};
 use crate::models::{ReleaseRecord, Source};
 use crate::osv;
@@ -87,6 +87,8 @@ struct Inner {
     signatures: Option<SignatureContext>,
     /// Vulnerability scanning; `None` when it is turned off.
     osv: Option<OsvContext>,
+    /// Actuator targets polled through the queue, by name ([`Resolver::poll_targets_forever`]).
+    targets: std::sync::RwLock<HashMap<String, ActuatorTarget>>,
     /// Product analytics, once started ([`Resolver::start_analytics`]).
     analytics: std::sync::OnceLock<crate::analytics::Analytics>,
 }
@@ -163,6 +165,7 @@ impl Resolver {
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
             analytics: std::sync::OnceLock::new(),
+            targets: std::sync::RwLock::new(HashMap::new()),
             osv: settings.osv_scanner_path.clone().map(|path| OsvContext {
                 scanner: osv::ScannerConfig {
                     path,
@@ -409,10 +412,16 @@ impl Resolver {
 
     /// Run one job. `Err` is worth retrying.
     async fn execute(&self, job: &Job) -> Result<Outcome, String> {
+        let coords = match (&job.subject, job.kind) {
+            (Subject::Target(name), JobKind::Actuator) => return self.poll_queued_target(name).await,
+            (Subject::Maven(coords), _) => coords,
+            (Subject::Target(_), kind) => return Err(format!("a {} job needs Maven coordinates", kind.as_str())),
+        };
         match job.kind {
+            JobKind::Actuator => unreachable!("handled above"),
             JobKind::Archive => {
                 let started = std::time::Instant::now();
-                let outcome = self.resolve_maven(&job.coords).await;
+                let outcome = self.resolve_maven(coords).await;
                 // Only releases someone asked for: backfill and refresh are bulk work, not use.
                 if job.priority == jobs::PRIORITY_INTERACTIVE
                     && let (Some(a), Ok(o)) = (self.analytics(), &outcome)
@@ -421,8 +430,8 @@ impl Resolver {
                 }
                 outcome
             }
-            JobKind::Versions => self.queue_new_versions(&job.coords, job.priority).await,
-            JobKind::Signature => self.check_signature(&job.coords).await,
+            JobKind::Versions => self.queue_new_versions(coords, job.priority).await,
+            JobKind::Signature => self.check_signature(coords).await,
         }
     }
 
@@ -472,6 +481,9 @@ impl Resolver {
     }
 
     async fn release_indexed(&self, a: &crate::analytics::Analytics, job: &Job, outcome: &Outcome, took: Duration) {
+        let Some(coords) = job.subject.coords() else {
+            return;
+        };
         let key = job.key.clone();
         let component = self.0.store.call(move |s| s.component(&key)).await.ok().flatten();
         let sboms = component.as_ref().map_or(0, |c| c.sboms.len());
@@ -488,9 +500,9 @@ impl Resolver {
         a.capture(
             "release_indexed",
             serde_json::json!({
-                "package": job.coords.product_purl(),
-                "version": job.coords.version,
-                "archive": job.coords.archive_purl(),
+                "package": coords.product_purl(),
+                "version": coords.version,
+                "archive": coords.archive_purl(),
                 "in_repository": matches!(outcome, Outcome::Stored),
                 "has_sbom": sboms > 0,
                 "sbom_count": sboms,
@@ -1024,6 +1036,34 @@ impl Resolver {
         let Ok(_permit) = self.0.permits.acquire().await else {
             return Err(IngestError::Unusable("shutting down".to_owned()));
         };
+        self.poll(target).await
+    }
+
+    /// The queued poll of the target `name`. A target no longer configured is dropped; a fetch
+    /// failure is retried by the queue; a target whose SBOMs can't make a release is logged and
+    /// dropped until the next scheduled poll.
+    async fn poll_queued_target(&self, name: &str) -> Result<Outcome, String> {
+        let target = self
+            .0
+            .targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned();
+        let Some(target) = target else {
+            return Ok(Outcome::Missing);
+        };
+        match self.poll(&target).await {
+            Ok(()) => Ok(Outcome::Stored),
+            Err(IngestError::Fetch(e)) => Err(e.to_string()),
+            Err(e @ IngestError::Unusable(_)) => {
+                tracing::warn!(target = %name, error = %e, "actuator target can't be indexed");
+                Ok(Outcome::Missing)
+            }
+        }
+    }
+
+    async fn poll(&self, target: &ActuatorTarget) -> Result<(), IngestError> {
         let resolved = ingest::actuator(&self.0.client, target, self.0.store.blobs()).await?;
         let (version, sboms) = (resolved.component.version.clone(), resolved.component.sboms.len());
         self.save(resolved)
@@ -1033,19 +1073,31 @@ impl Resolver {
         Ok(())
     }
 
-    /// Poll every target now, then every `interval`, forever.
+    /// Queue a poll of every target now, then every `interval`, forever. Polls run as jobs
+    /// ([`PRIORITY_ACTUATOR`](jobs::PRIORITY_ACTUATOR)): they share the queue's concurrency, survive a
+    /// restart, and a failed poll is retried with the queue's backoff.
     pub async fn poll_targets_forever(self, targets: Vec<ActuatorTarget>, interval: Duration) {
+        let polls: Vec<NewJob> = targets.iter().map(|t| NewJob::actuator(&t.name)).collect();
+        *self
+            .0
+            .targets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            targets.into_iter().map(|t| (t.name.clone(), t)).collect();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let this = &self;
-            let polls = targets.iter().map(|t| async move {
-                if let Err(e) = this.poll_target(t).await {
-                    tracing::warn!(target = %t.name, error = %e, "actuator poll failed");
-                }
-            });
-            futures_util::future::join_all(polls).await;
+            let jobs = polls.clone();
+            match self
+                .0
+                .store
+                .call(move |s| s.enqueue(&jobs, jobs::PRIORITY_ACTUATOR, None))
+                .await
+            {
+                Ok(_) => self.0.wake.notify_one(),
+                Err(e) => tracing::warn!(error = %e, "queueing actuator polls failed"),
+            }
         }
     }
 }

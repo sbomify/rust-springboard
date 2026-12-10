@@ -238,3 +238,50 @@ async fn changed_sboms_make_a_new_collection_version() {
     let v2_again = service.get_product_release(found[0].product_release).await.unwrap();
     assert_eq!(v2_again.latest_collection, v2.latest_collection);
 }
+
+#[tokio::test]
+async fn scheduled_polls_run_through_the_queue() {
+    let app = MockServer::start().await;
+    actuator(&app, cyclonedx("com.example", "orders", "2.1.0")).await;
+    let down = MockServer::start().await; // serves nothing: every poll fails
+    let server = start(None, |_| {}).await;
+    let broken = parse_targets(&format!(
+        "[[target]]\nname = \"billing\"\nurl = \"{}/actuator\"\n",
+        down.uri()
+    ))
+    .unwrap()
+    .remove(0);
+    tokio::spawn(
+        server
+            .resolver
+            .clone()
+            .poll_targets_forever(vec![target(&app, ""), broken], std::time::Duration::from_secs(3600)),
+    );
+    let coords = rusty_springboard::purl::MavenCoordinates::parse("pkg:maven/com.example/orders@2.1.0").unwrap();
+    let store = server.resolver.store().clone();
+    common::eventually("the queued poll", || {
+        let store = store.clone();
+        async move {
+            store
+                .call(|s| s.release("pkg:maven/com.example/orders", "2.1.0"))
+                .await
+                .unwrap()
+                .is_some()
+        }
+    })
+    .await;
+    // The failing target's poll stays queued, waiting out its retry delay.
+    common::eventually("the failed poll to wait for a retry", || {
+        let store = store.clone();
+        async move {
+            store
+                .call(|s| s.queue_status(rusty_springboard::store::now()))
+                .await
+                .unwrap()
+                .retrying
+                == 1
+        }
+    })
+    .await;
+    assert!(server.resolver.release(&coords).await.unwrap().is_some());
+}

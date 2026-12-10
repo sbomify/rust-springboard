@@ -424,13 +424,8 @@ const UPSERT_JOB: &str = "INSERT INTO jobs (key, kind, purl, priority, enqueued_
          priority = least(jobs.priority, excluded.priority)";
 
 fn upsert_job(c: &Connection, job: &NewJob, priority: i64, at: Seconds) -> Result<()> {
-    c.prepare_cached(UPSERT_JOB)?.execute(params![
-        job.key,
-        job.kind.as_str(),
-        job.coords.archive_purl(),
-        priority,
-        at
-    ])?;
+    c.prepare_cached(UPSERT_JOB)?
+        .execute(params![job.key, job.kind.as_str(), job.subject.stored(), priority, at])?;
     Ok(())
 }
 
