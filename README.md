@@ -519,7 +519,7 @@ MSRV is Rust 1.89. DuckDB is compiled from source (C++, bundled), so a cold buil
 
 ### libtea dependency
 
-The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. The pinned commit also has the server conformance checks ([sbomify/libtea-rs#134](https://github.com/sbomify/libtea-rs/pull/134)); move the pin to its merge commit once that lands. Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
+The responses are built from [`libtea-core`](https://github.com/sbomify/libtea-rs) models, and the tests use `libtea-client`. Building models outside `libtea-core` needs the public constructors from [sbomify/libtea-rs#118](https://github.com/sbomify/libtea-rs/pull/118), which are on libtea-rs `master` but not released yet, so `Cargo.toml` pins both crates with `rev` to a libtea-rs commit that includes it, and `deny.toml` allows only the sbomify/libtea-rs git source. The pinned commit is the merge of the server conformance checks ([sbomify/libtea-rs#134](https://github.com/sbomify/libtea-rs/pull/134)). Once a `libtea-core` release has them, switch both to crates.io and drop the `allow-git` entry.
 
 ### Conformance
 
