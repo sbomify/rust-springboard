@@ -7,6 +7,7 @@
 //! | `GET /queue` | Queue depth by priority, running and retrying jobs | `pypi-tea-refresh --status` |
 //! | `POST /queue/refresh?existing=true&limit=N` | Queue a version check of every known product | `pypi-tea-refresh [--existing] [--limit N]` |
 //! | `POST /queue/backfill` | Queue the Maven PURLs in the body, one per line | `pypi-tea-refresh --import-redis` |
+//! | `POST /osv/scan?all=true&limit=N` | Start a vulnerability scan of the SBOMs due one (or all); `202`, or `409` if one is running | `pypi-tea-osv [--all] [--limit N]` |
 //! | `GET /sboms/invalid?limit=N` | Stored SBOMs that fail their schema, with the first error | `/stats/invalid-sboms` |
 //!
 //! It has no authentication: [`Settings::admin_bind`](crate::config::Settings::admin_bind) must be a
@@ -56,6 +57,7 @@ pub fn router(resolver: Resolver) -> Router {
         .route("/queue/refresh", post(refresh))
         .route("/queue/backfill", post(backfill))
         .route("/sboms/invalid", get(invalid_sboms))
+        .route("/osv/scan", post(osv_scan))
         .layer(DefaultBodyLimit::max(MAX_BACKFILL_BYTES))
         .with_state(resolver)
 }
@@ -123,6 +125,38 @@ async fn invalid_sboms(
         .await
         .map(Json)
         .map_err(internal)
+}
+
+/// Options of `POST /osv/scan`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct ScanParams {
+    /// Rescan every SBOM, however recently scanned.
+    #[serde(default)]
+    pub all: bool,
+    /// Scan at most this many SBOMs.
+    pub limit: Option<usize>,
+}
+
+/// Start a scan in the background: it can take a while. `409` if one is running, `404` if scanning
+/// is off.
+async fn osv_scan(State(resolver): State<Resolver>, Query(params): Query<ScanParams>) -> Response {
+    if !resolver.osv_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            "vulnerability scanning is off (SPRINGBOARD_OSV_SCANNER_PATH)",
+        )
+            .into_response();
+    }
+    if resolver.osv_running() {
+        return (StatusCode::CONFLICT, "a scan is running already").into_response();
+    }
+    tokio::spawn(async move {
+        match resolver.scan_vulnerabilities(params.limit, params.all).await {
+            Ok(summary) => tracing::info!(?summary, "scan requested from the admin API done"),
+            Err(e) => tracing::warn!(error = %e, "scan requested from the admin API stopped"),
+        }
+    });
+    (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true}))).into_response()
 }
 
 /// Serve the admin API on `listener` until the process stops.

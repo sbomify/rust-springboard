@@ -25,6 +25,7 @@ use crate::ingest::{self, IngestError, Resolved};
 use crate::jobs::{self, Job, JobKind, NewJob};
 use crate::maven::{FetchError, MavenRepository};
 use crate::models::{ReleaseRecord, Source};
+use crate::osv;
 use crate::purl::MavenCoordinates;
 use crate::signatures::{self, Issuer, Keyserver, SignatureRecord, SignatureStatus, Streamed};
 use crate::store::{Enqueued, Store, StoreError, now};
@@ -84,6 +85,46 @@ struct Inner {
     missing_retry: Duration,
     /// Signature verification; `None` when it is turned off.
     signatures: Option<SignatureContext>,
+    /// Vulnerability scanning; `None` when it is turned off.
+    osv: Option<OsvContext>,
+}
+
+/// What vulnerability scans need.
+struct OsvContext {
+    scanner: osv::ScannerConfig,
+    rescan: Duration,
+    /// Held while a scan runs: one at a time.
+    running: tokio::sync::Mutex<()>,
+}
+
+/// What one vulnerability scan did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// SBOMs scanned.
+    pub scanned: u64,
+    /// Of those, with known vulnerabilities.
+    pub vulnerable: u64,
+    /// Of those, osv-scanner couldn't read (or stalled on).
+    pub unreadable: u64,
+    /// Scans dropped because their SBOM is no longer stored.
+    pub pruned: u64,
+}
+
+/// Why a vulnerability scan didn't run, or stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    /// Scanning is turned off (`SPRINGBOARD_OSV_SCANNER_PATH` is empty).
+    #[error("vulnerability scanning is off")]
+    Disabled,
+    /// A scan is running already.
+    #[error("a scan is running already")]
+    Busy,
+    /// osv-scanner, or OSV, is unavailable; nothing was recorded for the batch at hand.
+    #[error(transparent)]
+    Unavailable(#[from] osv::Unavailable),
+    /// The database or blob store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// What signature jobs need.
@@ -114,6 +155,16 @@ impl Resolver {
             resolve_wait: settings.resolve_wait,
             max_pending: settings.max_pending_lookups,
             missing_retry: settings.missing_retry,
+            osv: settings.osv_scanner_path.clone().map(|path| OsvContext {
+                scanner: osv::ScannerConfig {
+                    path,
+                    batch_size: settings.osv_batch_size.max(1),
+                    timeout: settings.osv_timeout,
+                    sbom_timeout: settings.osv_sbom_timeout,
+                },
+                rescan: settings.osv_rescan_interval,
+                running: tokio::sync::Mutex::new(()),
+            }),
             signatures: settings.signature_verification.then(|| {
                 let client = reqwest::Client::builder()
                     .user_agent(crate::USER_AGENT)
@@ -596,6 +647,114 @@ impl Resolver {
             ticker.tick().await;
             if let Err(e) = self.recheck_keys(interval).await {
                 tracing::warn!(error = %e, "re-checking signing keys failed");
+            }
+        }
+    }
+
+    // --- vulnerability scans ---
+
+    /// Scan the stored SBOMs that are due (never scanned, or not for `SPRINGBOARD_OSV_RESCAN_SECONDS`),
+    /// at most `limit`; with `all`, every one. Batches already scanned are kept if osv-scanner becomes
+    /// unavailable part-way.
+    pub async fn scan_vulnerabilities(&self, limit: Option<usize>, all: bool) -> Result<ScanSummary, ScanError> {
+        let ctx = self.0.osv.as_ref().ok_or(ScanError::Disabled)?;
+        let _running = ctx.running.try_lock().map_err(|_| ScanError::Busy)?;
+        let version = osv::scanner_version(&ctx.scanner.path).await?;
+        let scanner = format!("osv-scanner {version}");
+        let cutoff = if all {
+            now() + 1
+        } else {
+            now() - i64::try_from(ctx.rescan.as_secs()).unwrap_or(i64::MAX)
+        };
+        let due = self.0.store.call(move |s| s.sboms_due_for_scan(cutoff, limit)).await?;
+        if !due.is_empty() {
+            tracing::info!(sboms = due.len(), %scanner, "scanning SBOMs for vulnerabilities");
+        }
+        let mut summary = ScanSummary::default();
+        for batch in due.chunks(ctx.scanner.batch_size) {
+            let dir = self.0.store.blobs().scratch_dir().map_err(StoreError::from)?;
+            let blobs = self.0.store.blobs().clone();
+            let batch = batch.to_vec();
+            // Absolute: osv-scanner runs in the directory, and SPRINGBOARD_SBOM_DIR may be relative.
+            let dir_path = std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_owned());
+            let scan_dir = dir_path.clone();
+            // Stream each SBOM to a scratch file osv-scanner can read; never into memory.
+            let (files, mut results) = tokio::task::spawn_blocking(move || {
+                let mut files = Vec::new();
+                let mut results = Vec::new();
+                for (i, (sha, media_type)) in batch.into_iter().enumerate() {
+                    let Some(suffix) = osv::suffix(&media_type) else {
+                        let error = Some(format!("osv-scanner does not read {media_type}"));
+                        results.push((
+                            sha,
+                            osv::ScanResult {
+                                findings: Vec::new(),
+                                error,
+                            },
+                        ));
+                        continue;
+                    };
+                    let path = dir_path.join(format!("{i}{suffix}"));
+                    match osv::export_blob(&blobs, &sha, &path) {
+                        Ok(true) => files.push((sha, path)),
+                        // Replaced since the due list was read.
+                        Ok(false) => {}
+                        Err(e) => results.push((
+                            sha,
+                            osv::ScanResult {
+                                findings: Vec::new(),
+                                error: Some(e),
+                            },
+                        )),
+                    }
+                }
+                (files, results)
+            })
+            .await
+            .map_err(|e| StoreError::Task(e.to_string()))?;
+            results.extend(osv::scan(&ctx.scanner, &files, &scan_dir).await?);
+            summary.scanned += results.len() as u64;
+            summary.vulnerable += results.iter().filter(|(_, r)| !r.findings.is_empty()).count() as u64;
+            summary.unreadable += results.iter().filter(|(_, r)| r.error.is_some()).count() as u64;
+            let s = scanner.clone();
+            self.0
+                .store
+                .call(move |st| st.save_osv_scans(&s, now(), &results))
+                .await?;
+        }
+        summary.pruned = self.0.store.call(Store::prune_osv_scans).await? as u64;
+        if summary.scanned > 0 {
+            tracing::info!(
+                scanned = summary.scanned,
+                vulnerable = summary.vulnerable,
+                unreadable = summary.unreadable,
+                "vulnerability scan done"
+            );
+        }
+        Ok(summary)
+    }
+
+    /// Whether vulnerability scanning is on.
+    #[must_use]
+    pub fn osv_enabled(&self) -> bool {
+        self.0.osv.is_some()
+    }
+
+    /// Whether a vulnerability scan is running.
+    #[must_use]
+    pub fn osv_running(&self) -> bool {
+        self.0.osv.as_ref().is_some_and(|c| c.running.try_lock().is_err())
+    }
+
+    /// Scan what is due every `interval`, forever.
+    pub async fn scan_forever(self, interval: Duration) {
+        let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match self.scan_vulnerabilities(None, false).await {
+                Ok(_) | Err(ScanError::Busy | ScanError::Disabled) => {}
+                Err(e) => tracing::warn!(error = %e, "vulnerability scan stopped"),
             }
         }
     }

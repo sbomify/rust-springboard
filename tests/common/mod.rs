@@ -244,6 +244,8 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         resolve_wait: Duration::from_secs(5),
         // Never the real keyserver: a test that needs one serves its own.
         keyserver_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+        // Tests that scan point this at a stand-in.
+        osv_scanner_path: None,
         ..Settings::default()
     };
     configure(&mut settings);

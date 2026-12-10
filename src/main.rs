@@ -88,6 +88,9 @@ async fn run(command: Command, settings: Settings) -> Result<(), String> {
     match command {
         Command::Serve => {
             resolver.spawn_worker().await.map_err(|e| e.to_string())?;
+            if settings.osv_scanner_path.is_some() {
+                tokio::spawn(resolver.clone().scan_forever(settings.osv_scan_interval));
+            }
             if settings.signature_verification {
                 tokio::spawn(resolver.clone().recheck_keys_forever());
             }

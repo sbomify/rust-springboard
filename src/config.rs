@@ -72,6 +72,18 @@ pub struct Settings {
     pub keyserver_url: Url,
     /// How often a cached signing key is fetched again, to notice a revocation.
     pub key_recheck_interval: Duration,
+    /// The osv-scanner (v2) binary; `None` (an empty variable) turns vulnerability scanning off.
+    pub osv_scanner_path: Option<PathBuf>,
+    /// SBOMs per osv-scanner run.
+    pub osv_batch_size: usize,
+    /// Longest one osv-scanner run over a batch may take.
+    pub osv_timeout: Duration,
+    /// Longest one osv-scanner run over a single SBOM may take (a failed batch, retried one by one).
+    pub osv_sbom_timeout: Duration,
+    /// How long a scan holds before the SBOM is scanned again (the OSV database changes).
+    pub osv_rescan_interval: Duration,
+    /// How often the server looks for SBOMs due a scan.
+    pub osv_scan_interval: Duration,
 }
 
 impl Default for Settings {
@@ -96,6 +108,12 @@ impl Default for Settings {
             signature_verification: true,
             keyserver_url: Url::parse("https://keys.openpgp.org/").expect("valid URL"),
             key_recheck_interval: Duration::from_secs(7 * 86_400),
+            osv_scanner_path: Some(PathBuf::from("osv-scanner")),
+            osv_batch_size: 50,
+            osv_timeout: Duration::from_secs(120),
+            osv_sbom_timeout: Duration::from_secs(60),
+            osv_rescan_interval: Duration::from_secs(86_400),
+            osv_scan_interval: Duration::from_secs(3600),
         }
     }
 }
@@ -151,6 +169,13 @@ impl Settings {
         secs("ACTUATOR_POLL_SECONDS", &mut s.actuator_poll_interval)?;
         secs("REFRESH_INTERVAL_SECONDS", &mut s.refresh_interval)?;
         secs("KEY_RECHECK_SECONDS", &mut s.key_recheck_interval)?;
+        secs("OSV_TIMEOUT_SECONDS", &mut s.osv_timeout)?;
+        secs("OSV_SBOM_TIMEOUT_SECONDS", &mut s.osv_sbom_timeout)?;
+        secs("OSV_RESCAN_SECONDS", &mut s.osv_rescan_interval)?;
+        secs("OSV_SCAN_INTERVAL_SECONDS", &mut s.osv_scan_interval)?;
+        if let Some((_, v)) = get("OSV_SCANNER_PATH") {
+            s.osv_scanner_path = (!v.trim().is_empty()).then(|| PathBuf::from(v));
+        }
         if let Some((name, v)) = get("SIGNATURE_VERIFICATION") {
             s.signature_verification = match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -190,6 +215,7 @@ impl Settings {
         };
         count("MAX_PENDING_LOOKUPS", &mut s.max_pending_lookups)?;
         count("WORKER_CONCURRENCY", &mut s.worker_concurrency)?;
+        count("OSV_BATCH_SIZE", &mut s.osv_batch_size)?;
         if let Some((name, v)) = get("MAX_ARCHIVE_BYTES") {
             s.max_archive_bytes = v.parse().map_err(|e| invalid(&name, e))?;
         }
