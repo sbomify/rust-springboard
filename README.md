@@ -44,6 +44,7 @@ graph LR
 Traffic can't turn into unbounded upstream work, and no SBOM can exhaust memory:
 
 - **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
+- **Reads don't wait for writes.** One connection writes, one transaction per stored release. Four more connections to the same database answer reads, each seeing the last committed state, so a lookup is never queued behind a write.
 - **One resolution per jar.** Every resolution is a job in a persistent queue ([Work queue](#work-queue)). Concurrent lookups of the same jar share one job, and at most `SPRINGBOARD_WORKER_CONCURRENCY` jobs reach upstream at once.
 - **Lookups are bounded.** A lookup of an unknown release queues it ahead of all other work, waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The job carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` lookups are queued, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.

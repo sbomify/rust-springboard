@@ -219,16 +219,26 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 ";
 
-/// The database and the SBOM blob store. Cheap to clone; one connection, serialised by a mutex. Use
+/// The database and the SBOM blob store. Cheap to clone. Writes go through one connection, serialised
+/// by a mutex; reads through a few more connections to the same database ([`READERS`]), so they
+/// don't wait for a write. Use
 /// [`Store::call`] from async code.
 #[derive(Clone)]
 pub struct Store {
+    /// The one connection that writes.
     conn: Arc<Mutex<Connection>>,
+    /// Connections that only read, to the same database: reads go ahead while a write runs.
+    readers: Arc<Vec<Mutex<Connection>>>,
+    /// Where the next read starts looking for a free reader.
+    next_reader: Arc<std::sync::atomic::AtomicUsize>,
     blobs: BlobStore,
     /// Bumped by every write that changes what a page shows, so the listing and sitemap know to
     /// catch up (see [`Store::changes`]).
     changes: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// Reader connections, besides the writer.
+pub const READERS: usize = 4;
 
 /// Unix seconds now.
 #[must_use]
@@ -560,8 +570,13 @@ impl Store {
 
     fn init(conn: Connection, blobs: BlobStore) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        let readers = (0..READERS)
+            .map(|_| conn.try_clone().map(Mutex::new))
+            .collect::<duckdb::Result<Vec<_>>>()?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(readers),
+            next_reader: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             blobs,
             // Not zero: whatever is stored when the server starts counts as a change.
             changes: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -580,6 +595,22 @@ impl Store {
         f(&mut conn)
     }
 
+    /// Run a read on one of the reader connections: a free one if there is, else wait for the next.
+    /// Reads never wait for the writer: each sees the last committed state.
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let n = self.readers.len();
+        let start = self.next_reader.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for i in 0..n {
+            if let Ok(conn) = self.readers[(start + i) % n].try_lock() {
+                return f(&conn);
+            }
+        }
+        let conn = self.readers[start % n]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&conn)
+    }
+
     /// Run `f` against the store on the blocking thread pool.
     pub async fn call<T: Send + 'static>(&self, f: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
         let store = self.clone();
@@ -590,7 +621,7 @@ impl Store {
 
     /// Whether the database answers.
     pub fn healthy(&self) -> Result<()> {
-        self.with(|c| Ok(c.query_row("SELECT 1", [], |_| Ok(()))?))
+        self.read(|c| Ok(c.query_row("SELECT 1", [], |_| Ok(()))?))
     }
 
     /// Store one component of a release, with the content of its SBOMs (by artifact UUID), in one
@@ -778,7 +809,7 @@ impl Store {
 
     /// Whether `key` was found missing at or after `since`.
     pub fn missing_since(&self, key: &str, since: Seconds) -> Result<bool> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT 1 FROM missing WHERE key = $1 AND checked_at >= $2",
                 params![key, since],
@@ -791,7 +822,7 @@ impl Store {
 
     /// What a UUID names.
     pub fn entity(&self, uuid: &Uuid) -> Result<Option<Entity>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT kind, product_purl, version, component_key FROM entities WHERE uuid = $1",
                 params![uuid.to_string()],
@@ -817,7 +848,7 @@ impl Store {
 
     /// The product's display name, if it is stored.
     pub fn product_name(&self, purl: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.query_row("SELECT name FROM products WHERE purl = $1", params![purl], |r| r.get(0))
                     .optional()?,
@@ -856,7 +887,7 @@ impl Store {
 
     /// A stored release.
     pub fn release(&self, product_purl: &str, version: &str) -> Result<Option<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let pos: Option<i64> = c
                 .query_row(
                     "SELECT pos FROM releases WHERE product_purl = $1 AND version = $2",
@@ -873,7 +904,7 @@ impl Store {
 
     /// The release a component belongs to, by component key.
     pub fn release_of_component(&self, key: &str) -> Result<Option<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let pos: Option<i64> = c
                 .query_row("SELECT release_pos FROM components WHERE key = $1", params![key], |r| {
                     r.get(0)
@@ -888,7 +919,7 @@ impl Store {
 
     /// Every release of a product, in the order they were stored.
     pub fn releases_of(&self, product_purl: &str) -> Result<Vec<ReleaseRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let positions: Vec<i64> = c
                 .prepare_cached("SELECT pos FROM releases WHERE product_purl = $1 ORDER BY pos")?
                 .query_map(params![product_purl], |r| r.get(0))?
@@ -909,7 +940,7 @@ impl Store {
             "SELECT purl, name, uuid FROM products WHERE $1 IS NULL OR (name, uuid) > ($1, $2)
              ORDER BY name, uuid LIMIT $3"
         };
-        self.with(|c| {
+        self.read(|c| {
             let (name, uuid) = after.map_or((None, None), |(n, u)| (Some(n.as_str()), Some(u.as_str())));
             Ok(c.prepare_cached(sql)?
                 .query_map(params![name, uuid, sql_limit(limit)], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -924,7 +955,7 @@ impl Store {
         } else {
             "SELECT pos FROM releases WHERE $1 IS NULL OR pos > $1 ORDER BY pos LIMIT $2"
         };
-        self.with(|c| {
+        self.read(|c| {
             let positions: Vec<i64> = c
                 .prepare_cached(sql)?
                 .query_map(params![after, sql_limit(limit)], |r| r.get(0))?
@@ -1107,7 +1138,7 @@ impl Store {
 
     /// Queue depth at `at`.
     pub fn queue_status(&self, at: Seconds) -> Result<QueueStatus> {
-        self.with(|c| {
+        self.read(|c| {
             let priorities: Vec<PriorityDepth> = c
                 .prepare_cached("SELECT priority, count(*) FROM jobs GROUP BY priority ORDER BY priority")?
                 .query_map([], |r| {
@@ -1137,7 +1168,7 @@ impl Store {
     /// (`maven:<g>:<a>::<classifier>:<type>`) per product and classifier/type, in order, at most
     /// `limit` (all with `None`).
     pub fn maven_archive_kinds(&self, limit: Option<usize>) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT DISTINCT concat_ws(':', s[1], s[2], s[3], '', s[5], s[6]) AS k FROM (
                      SELECT string_split(key, ':') AS s FROM components WHERE key LIKE 'maven:%'
@@ -1150,7 +1181,7 @@ impl Store {
 
     /// The component keys of every stored Maven archive, in order.
     pub fn maven_component_keys(&self) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT key FROM components WHERE key LIKE 'maven:%' ORDER BY key")?
                     .query_map([], |r| r.get(0))?
@@ -1163,7 +1194,7 @@ impl Store {
 
     /// A stored component, by key.
     pub fn component(&self, key: &str) -> Result<Option<ComponentRecord>> {
-        self.with(|c| {
+        self.read(|c| {
             let record: Option<String> = c
                 .query_row("SELECT record FROM components WHERE key = $1", params![key], |r| {
                     r.get(0)
@@ -1227,7 +1258,7 @@ impl Store {
     /// A cached key, by the issuer it was looked up by: the armored key (`None`: the keyserver didn't
     /// have it) and when it was fetched.
     pub fn cached_key(&self, lookup: &str) -> Result<Option<(Option<String>, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT armored, fetched_at FROM pgp_keys WHERE lookup = $1",
                 params![lookup],
@@ -1251,7 +1282,7 @@ impl Store {
 
     /// Cached keys fetched at or before `before` that some verified component was signed with.
     pub fn stale_signing_keys(&self, before: Seconds) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT k.lookup FROM pgp_keys k WHERE k.fetched_at <= $1
                  AND EXISTS (SELECT 1 FROM component_signers s WHERE s.lookup = k.lookup) ORDER BY k.lookup",
@@ -1264,7 +1295,7 @@ impl Store {
     /// The components verified as signed by the key looked up as `lookup`: `(component key,
     /// fingerprint)`.
     pub fn components_signed_by(&self, lookup: &str) -> Result<Vec<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT component_key, fingerprint FROM component_signers WHERE lookup = $1 ORDER BY component_key",
             )?
@@ -1278,7 +1309,7 @@ impl Store {
     /// Stored SBOMs never scanned, or last scanned before `cutoff`: `(sha256, media type)`, at most
     /// `limit`, never scanned first.
     pub fn sboms_due_for_scan(&self, cutoff: Seconds, limit: Option<usize>) -> Result<Vec<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT s.blob, any_value(s.media_type) FROM sboms s LEFT JOIN osv_scans o ON o.sha256 = s.blob
                  WHERE o.sha256 IS NULL OR o.scanned_at < $1
@@ -1339,7 +1370,7 @@ impl Store {
     /// The latest scans of these SBOMs, by SHA-256. An SBOM never scanned has no entry.
     pub fn osv_scans(&self, sha256s: &[String]) -> Result<HashMap<String, crate::osv::StoredScan>> {
         use std::io::Read as _;
-        self.with(|c| {
+        self.read(|c| {
             let mut stmt =
                 c.prepare_cached("SELECT scanned_at, scanner, error, findings FROM osv_scans WHERE sha256 = $1")?;
             let mut out = HashMap::new();
@@ -1416,7 +1447,7 @@ impl Store {
 
     /// How many releases the listing of `family` (`""`: all) has.
     pub fn listing_count(&self, family: &str) -> Result<u64> {
-        self.with(|c| {
+        self.read(|c| {
             let n: i64 = c
                 .prepare_cached("SELECT count(*) FROM listing WHERE family = $1")?
                 .query_row(params![family], |r| r.get(0))?;
@@ -1426,7 +1457,7 @@ impl Store {
 
     /// The listing's families with at least one release, besides `""`.
     pub fn listing_families(&self) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT DISTINCT family FROM listing WHERE family <> '' ORDER BY family")?
                     .query_map([], |r| r.get(0))?
@@ -1441,7 +1472,7 @@ impl Store {
             i64::try_from(first).unwrap_or(i64::MAX),
             i64::try_from(last).unwrap_or(i64::MAX),
         );
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT product_purl, version, name, formats FROM listing
                  WHERE family = $1 AND pos BETWEEN $2 AND $3 ORDER BY pos",
@@ -1527,7 +1558,7 @@ impl Store {
 
     /// The sitemap's shards and the newest `lastmod` in each.
     pub fn sitemap_shards(&self) -> Result<Vec<(i64, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT shard, max(lastmod) FROM sitemap GROUP BY shard ORDER BY shard")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1538,7 +1569,7 @@ impl Store {
 
     /// The pages of one sitemap shard: `(product purl, version, lastmod)`, in a stable order.
     pub fn sitemap_shard(&self, shard: i64) -> Result<Vec<(String, String, Seconds)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT product_purl, version, lastmod FROM sitemap WHERE shard = $1 ORDER BY product_purl, version",
             )?
@@ -1549,14 +1580,14 @@ impl Store {
 
     /// Whether a job with this key is queued.
     pub fn is_queued(&self, key: &str) -> Result<bool> {
-        self.with(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
+        self.read(|c| exists(c, "SELECT 1 FROM jobs WHERE key = $1", key))
     }
 
     // --- stats (see crate::stats) ---
 
     /// Every non-zero running total: `(kind, key, n)`.
     pub fn counters(&self) -> Result<Vec<(String, String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT kind, key, n FROM counters WHERE n <> 0 ORDER BY kind, key")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1567,7 +1598,7 @@ impl Store {
 
     /// Daily counts from `since` on: `(day, kind, key, n)`.
     pub fn daily_counters(&self, since: Seconds) -> Result<Vec<(Seconds, String, String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT day, kind, key, n FROM daily_counters WHERE day >= $1 AND n <> 0 ORDER BY day, kind, key",
             )?
@@ -1638,7 +1669,7 @@ impl Store {
 
     /// The `limit` largest usage counts of `kind`: `(key, count)`.
     pub fn usage_top(&self, kind: &str, limit: usize) -> Result<Vec<(String, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT key, count FROM usage_counts WHERE kind = $1 ORDER BY count DESC, key LIMIT $2",
             )?
@@ -1649,7 +1680,7 @@ impl Store {
 
     /// The sum of the usage counts of `kind`.
     pub fn usage_total(&self, kind: &str) -> Result<i64> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT coalesce(sum(count), 0) FROM usage_counts WHERE kind = $1")?
                     .query_row(params![kind], |r| r.get(0))?,
@@ -1659,7 +1690,7 @@ impl Store {
 
     /// Queries per day from `since` on.
     pub fn usage_daily(&self, since: Seconds) -> Result<Vec<(Seconds, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT day, queries FROM usage_daily WHERE day >= $1 ORDER BY day")?
                     .query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1670,7 +1701,7 @@ impl Store {
 
     /// The newest recent queries (JSON), newest first.
     pub fn usage_recent(&self, limit: usize) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT entry FROM usage_recent ORDER BY id DESC LIMIT $1")?
                     .query_map(params![sql_limit(limit)], |r| r.get(0))?
@@ -1684,7 +1715,7 @@ impl Store {
     /// Earlier collections of the product or component release `owner` (its UUID), oldest first:
     /// `(version, record JSON)`.
     pub fn collection_history(&self, owner: &Uuid) -> Result<Vec<(u64, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.prepare_cached("SELECT version, record FROM collection_history WHERE owner = $1 ORDER BY version")?
                     .query_map(params![owner.to_string()], |r| {
@@ -1697,7 +1728,7 @@ impl Store {
 
     /// An earlier version of an artifact: its component key and SBOM record.
     pub fn artifact_revision(&self, uuid: &Uuid, version: u64) -> Result<Option<(String, SbomRecord)>> {
-        self.with(|c| {
+        self.read(|c| {
             let row: Option<(String, String)> = c
                 .query_row(
                     "SELECT component_key, record FROM artifact_history WHERE uuid = $1 AND version = $2",
@@ -1716,7 +1747,7 @@ impl Store {
 
     /// A value from `meta`.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(
                 c.query_row("SELECT value FROM meta WHERE key = $1", params![key], |r| r.get(0))
                     .optional()?,
@@ -1737,7 +1768,7 @@ impl Store {
 
     /// Stored SBOMs that fail their schema, by product, version and path, at most `limit`.
     pub fn invalid_sboms(&self, limit: usize) -> Result<Vec<InvalidSbom>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.prepare_cached(
                 "SELECT r.product_purl, r.version, c.name, s.path, s.format, s.validation_error, s.uuid
                  FROM sboms s JOIN components c ON c.key = s.component_key JOIN releases r ON r.pos = c.release_pos
@@ -1763,7 +1794,7 @@ impl Store {
     /// itself is never read through the database; stream it with
     /// [`BlobStore::open_verified`](crate::blobs::BlobStore::open_verified).
     pub fn sbom_blob(&self, uuid: &Uuid) -> Result<Option<(String, String)>> {
-        self.with(|c| {
+        self.read(|c| {
             Ok(c.query_row(
                 "SELECT blob, media_type FROM sboms WHERE uuid = $1",
                 params![uuid.to_string()],
@@ -1871,6 +1902,33 @@ mod tests {
             collection: crate::models::CollectionRevision::initial(),
         };
         (record, contents)
+    }
+
+    #[test]
+    fn reads_go_ahead_while_the_writer_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.duckdb"), &dir.path().join("sboms")).unwrap();
+        let (record, contents) = component("maven:g:a:1::jar", "a", "1", 1);
+        let staged = stage(&store, &contents);
+        store.save_component("pkg:maven/g/a", "g:a", &record, staged).unwrap();
+        // Hold the writer, mid-transaction, and read from another thread meanwhile.
+        store
+            .with(|c| {
+                let tx = c.transaction()?;
+                tx.execute("UPDATE meta SET value = value WHERE key = 'x'", [])?;
+                let reader = store.clone();
+                let (done, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = done.send(reader.release("pkg:maven/g/a", "1").map(|r| r.is_some()));
+                });
+                let read = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("a read waited for the writer");
+                assert!(read.unwrap());
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

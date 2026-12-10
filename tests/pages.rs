@@ -178,13 +178,16 @@ async fn listing_home_and_agents() {
 #[tokio::test]
 async fn sitemap_over_http() {
     let (_repo, server) = catalog().await;
+    // The upkeep task may have run between two of the three saves: wait for all three pages.
     eventually("the sitemap", || async {
-        get(&server, "/sitemap.xml")
+        get(&server, "/sitemap-1.xml")
             .await
             .text()
             .await
             .unwrap()
-            .contains("sitemap-1.xml")
+            .matches("<url>")
+            .count()
+            == 3
     })
     .await;
     let index = get(&server, "/sitemap.xml").await.text().await.unwrap();
