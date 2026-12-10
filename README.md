@@ -32,8 +32,10 @@ graph LR
     Client -->|TEI / PURL| API["rusty-springboard<br/>(axum)"]
     API <-->|reads| DB[("DuckDB<br/>records, metadata")]
     API -->|downloads| Blobs[("SBOM files<br/>by SHA-256")]
-    API -->|unknown release| Resolver
     Resolver -->|range requests| Maven["Maven repository"]
+    API -->|unknown release| Queue[("jobs<br/>(DuckDB)")]
+    Queue --> Resolver
+    Admin["queue CLI / admin API<br/>(loopback)"] -->|refresh, backfill| Queue
     Resolver -->|"GET /actuator/sbom (timer)"| Apps["Spring Boot apps"]
     Resolver -->|results| DB
     Resolver -->|SBOM content| Blobs
@@ -42,8 +44,8 @@ graph LR
 Traffic can't turn into unbounded upstream work, and no SBOM can exhaust memory:
 
 - **Stored releases never go upstream.** Records and metadata are in DuckDB; SBOM content is on disk (below).
-- **One resolution per jar.** Concurrent lookups of the same jar share one resolution, and at most `SPRINGBOARD_WORKER_CONCURRENCY` resolutions reach upstream at once.
-- **Lookups are bounded.** A lookup of an unknown release waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The resolution carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` resolutions are in flight, new ones are shed with `503` straight away.
+- **One resolution per jar.** Every resolution is a job in a persistent queue ([Work queue](#work-queue)). Concurrent lookups of the same jar share one job, and at most `SPRINGBOARD_WORKER_CONCURRENCY` jobs reach upstream at once.
+- **Lookups are bounded.** A lookup of an unknown release queues it ahead of all other work, waits at most `SPRINGBOARD_RESOLVE_WAIT_SECONDS`, then answers `503` with `Retry-After`. The job carries on and stores its result for the next lookup. Once `SPRINGBOARD_MAX_PENDING_LOOKUPS` lookups are queued, new ones are shed with `503` straight away.
 - **Missing jars are remembered.** A jar the repository doesn't have is not asked for again for `SPRINGBOARD_MISSING_RETRY_SECONDS`.
 - **Every request has a deadline** (`SPRINGBOARD_REQUEST_TIMEOUT_SECONDS`).
 - **SBOMs are never held in memory.** An SBOM is untrusted input of any size: it is streamed in, inspected, stored and served without ever being read whole, and each one is capped at 32 MiB on disk ([SBOM storage](#sbom-storage)).
@@ -56,7 +58,7 @@ cd rusty-springboard
 cargo run --release              # serves http://localhost:8000, writes springboard.duckdb and sboms/
 
 # Or resolve one release from the command line:
-cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'
+cargo run --release -- lookup 'pkg:maven/com.example/orders@2.1.0'    # with the server stopped
 ```
 
 ### SBOM storage
@@ -86,14 +88,16 @@ All settings are environment variables with the `SPRINGBOARD_` prefix:
 | `SPRINGBOARD_BIND` | `127.0.0.1:8000` | Listen address |
 | `SPRINGBOARD_MAVEN_REPOSITORY_URL` | `https://repo1.maven.org/maven2/` | Repository to read jars from; empty turns Maven lookups off |
 | `SPRINGBOARD_RESOLVE_WAIT_SECONDS` | `20` | How long a lookup of an unknown release waits |
-| `SPRINGBOARD_MAX_PENDING_LOOKUPS` | `500` | Resolutions in flight before new lookups are shed |
-| `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Resolutions talking to upstream at once |
+| `SPRINGBOARD_MAX_PENDING_LOOKUPS` | `500` | Lookups queued before new ones are shed |
+| `SPRINGBOARD_WORKER_CONCURRENCY` | `16` | Jobs and actuator polls talking to upstream at once |
 | `SPRINGBOARD_REQUEST_TIMEOUT_SECONDS` | `30` | Hard per-request deadline |
 | `SPRINGBOARD_UPSTREAM_TIMEOUT_SECONDS` | `30` | Timeout of one upstream HTTP request |
 | `SPRINGBOARD_MAX_ARCHIVE_BYTES` | `268435456` | Largest jar downloaded whole, to a scratch file on disk, from a repository that ignores `Range` |
 | `SPRINGBOARD_MISSING_RETRY_SECONDS` | `3600` | How long a missing jar is remembered |
 | `SPRINGBOARD_ACTUATOR_TARGETS` | unset | Actuator targets file (TOML, below) |
 | `SPRINGBOARD_ACTUATOR_POLL_SECONDS` | `900` | How often actuator targets are polled |
+| `SPRINGBOARD_REFRESH_INTERVAL_SECONDS` | `604800` | How often every known product is checked for new versions (weekly); `0` turns it off |
+| `SPRINGBOARD_ADMIN_BIND` | `127.0.0.1:8001` | Listen address of the admin API used by `rusty-springboard queue`; must be loopback; empty turns it off |
 
 Logging follows `RUST_LOG` (default `info`).
 
@@ -117,6 +121,38 @@ SPRINGBOARD_ACTUATOR_TARGETS=targets.toml cargo run --release -- poll    # poll 
 ```
 
 Actuator URLs are never published: an actuator component has no distribution.
+
+### Work queue
+
+All upstream work on jars runs from a `jobs` table in DuckDB, inside the server process. Because the queue is in the database, a crash or restart doesn't lose work: jobs that were running are picked up again as soon as the server starts.
+
+| Priority | Work |
+|---|---|
+| `0` interactive | A lookup of a release that isn't stored. Someone is waiting for it |
+| `5` backfill | Archives or products an operator queued with `rusty-springboard queue backfill` |
+| `9` refresh | The scheduled check for new versions, or `rusty-springboard queue refresh` |
+
+- **Order.** Lower priorities run first, and jobs of equal priority run oldest first.
+- **Dedupe.** There is one job per archive. Queueing an archive that is already queued only raises its priority, and a raise also cancels any retry delay, so a lookup never waits behind a refresh job's backoff.
+- **Leases.** A claimed job is leased for 10 minutes and may run for 9, so it's never run twice. Only one process ever writes to the database, so leases left behind at startup belong to a stopped process, and their jobs resume straight away.
+- **Retries.** A job that fails upstream (network, `5xx`) is retried after 30 s, then 1, 2 and 4 minutes, and dropped after 5 attempts. A jar the repository doesn't have (`404`) isn't a failure: it is remembered as missing.
+- **Scheduled refresh.** Every `SPRINGBOARD_REFRESH_INTERVAL_SECONDS`, the server reads `maven-metadata.xml` for every stored product and queues the versions it doesn't have yet. It does this for each kind of archive the product has: the plain jar, a `classifier`, or a `war`. Snapshot versions are skipped. The first start only starts the clock, and the time of the last refresh is kept in the database, so restarts don't delay or repeat it.
+
+DuckDB allows only one writing process, so `rusty-springboard queue` doesn't open the database. It calls the running server's admin API on `SPRINGBOARD_ADMIN_BIND`, which listens on loopback only and is separate from the TEA listener:
+
+```bash
+rusty-springboard queue status                     # jobs per priority, running, waiting to retry
+rusty-springboard queue refresh                    # check every known product for new versions now
+rusty-springboard queue refresh --existing         # ...and re-resolve every stored jar
+rusty-springboard queue refresh --limit 100        # check at most 100 products
+rusty-springboard queue backfill purls.txt         # queue a list of PURLs at backfill priority (- for stdin)
+```
+
+A backfill list has one Maven PURL per line, and blank lines and `#` comments are ignored. A versioned PURL (`pkg:maven/com.example/orders@2.1.0`) queues that jar. An unversioned one (`pkg:maven/com.example/orders`, optionally with `classifier` or `type`) queues every version the repository lists. Jars that are already stored, or were recently found missing, are skipped. The answer counts what was queued and skipped, and lists invalid lines.
+
+The same operations are plain HTTP, for scripts: `GET /queue`, `POST /queue/refresh?existing=true&limit=N`, and `POST /queue/backfill` with the list as the body.
+
+`rusty-springboard lookup` and `poll` open the database themselves, so run them only while the server is stopped.
 
 ## TEA endpoints
 

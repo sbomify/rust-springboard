@@ -20,17 +20,21 @@
 //! | [`config`] | Settings from `SPRINGBOARD_*` variables, actuator targets file | `config.py` |
 //! | [`store`] | DuckDB storage of records and metadata | `db.py`, `store.py` |
 //! | [`blobs`] | SBOM content on disk, addressed by SHA-256; streamed, never held in memory | |
-//! | [`resolver`] | Bounded, single-flight on-demand resolution | `lookup.py`, `jobs.py`, `worker.py` |
+//! | [`jobs`] | The persistent work queue: priorities, leases, retries | `jobs.py` |
+//! | [`resolver`] | Bounded on-demand resolution, the queue runner, scheduled refresh | `lookup.py`, `worker.py` |
+//! | [`admin`] | Loopback-only admin API: queue status, refresh, backfill | `refresh.py` |
 //! | [`ingest`] | Resolve one jar or actuator target into stored records | `ingest.py` |
 //! | [`tea`] | Pure builders from stored records to [`libtea_core`] models | `tea.py` |
 //! | [`maven`], [`actuator`], [`zip`], [`jar`], [`sbom_format`], [`purl`], [`uuids`] | Upstream clients and parsers | `services/` |
 
 pub mod actuator;
+pub mod admin;
 pub mod app;
 pub mod blobs;
 pub mod config;
 pub mod ingest;
 pub mod jar;
+pub mod jobs;
 pub mod maven;
 pub mod models;
 pub mod purl;

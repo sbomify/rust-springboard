@@ -132,6 +132,45 @@ impl MavenCoordinates {
         Ok(())
     }
 
+    /// The coordinates a component key (`maven:<g>:<a>:<v>:<classifier>:<type>`) was made from;
+    /// `None` for any other key. The inverse of [`MavenCoordinates::component_key`].
+    #[must_use]
+    pub fn from_component_key(key: &str) -> Option<Self> {
+        let parts: Vec<&str> = key.split(':').collect();
+        let ["maven", group, artifact, version, classifier, packaging] = parts.as_slice() else {
+            return None;
+        };
+        let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        let coords = Self {
+            group: (*group).to_owned(),
+            artifact: (*artifact).to_owned(),
+            version: non_empty(version),
+            classifier: non_empty(classifier),
+            packaging: (*packaging).to_owned(),
+        };
+        coords.validate().ok()?;
+        Some(coords)
+    }
+
+    /// The same archive at `version`, which must be a valid coordinate.
+    pub fn with_version(&self, version: &str) -> Result<Self, PurlError> {
+        let coords = Self {
+            version: Some(version.to_owned()),
+            ..self.clone()
+        };
+        coords.validate()?;
+        Ok(coords)
+    }
+
+    /// The same archive without a version: the key of all its versions.
+    #[must_use]
+    pub fn unversioned(&self) -> Self {
+        Self {
+            version: None,
+            ..self.clone()
+        }
+    }
+
     /// The unversioned PURL that names the product: `pkg:maven/<groupId>/<artifactId>`.
     #[must_use]
     pub fn product_purl(&self) -> String {
@@ -300,6 +339,29 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn component_keys_round_trip() {
+        for purl in [
+            "pkg:maven/com.example/demo@1.0",
+            "pkg:maven/com.example/demo@1.0?classifier=exec&type=war",
+            "pkg:maven/com.example/demo?classifier=exec",
+        ] {
+            let c = MavenCoordinates::parse(purl).unwrap();
+            assert_eq!(MavenCoordinates::from_component_key(&c.component_key()), Some(c));
+        }
+        assert_eq!(MavenCoordinates::from_component_key("actuator:orders:1.0"), None);
+        assert_eq!(MavenCoordinates::from_component_key("maven:g:a:1:x:pom"), None);
+        assert_eq!(MavenCoordinates::from_component_key("maven:g:..:1::jar"), None);
+
+        let c = MavenCoordinates::parse("pkg:maven/com.example/demo?classifier=exec").unwrap();
+        assert_eq!(
+            c.with_version("2.0").unwrap().archive_purl(),
+            "pkg:maven/com.example/demo@2.0?classifier=exec"
+        );
+        assert!(c.with_version("../x").is_err());
+        assert_eq!(c.with_version("2.0").unwrap().unversioned(), c);
     }
 
     #[test]

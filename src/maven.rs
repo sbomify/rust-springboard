@@ -334,6 +334,67 @@ impl MavenRepository {
         }
         Ok(digests)
     }
+
+    /// The release versions the repository lists for `coords`' artifact in its `maven-metadata.xml`,
+    /// oldest first; `Ok(None)` when it has no such artifact. Snapshot versions are left out, and so is
+    /// any version that is not a valid coordinate.
+    pub async fn versions(&self, coords: &MavenCoordinates) -> Result<Option<Vec<String>>, FetchError> {
+        let path = format!(
+            "{}/{}/maven-metadata.xml",
+            coords.group.replace('.', "/"),
+            coords.artifact
+        );
+        // Coordinates are restricted to path-safe characters, so this stays under the base.
+        let url = self
+            .base
+            .join(&path)
+            .map_err(|e| FetchError(format!("{path}: {e}")))?
+            .to_string();
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::http(&url, &e))?;
+        match resp.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
+            s => return Err(FetchError::status(&url, s)),
+        }
+        let body = read_bounded(resp, &url, MAX_METADATA_BYTES)
+            .await?
+            .ok_or_else(|| FetchError(format!("{url}: over {MAX_METADATA_BYTES} bytes")))?;
+        let text = String::from_utf8_lossy(&body);
+        Ok(Some(
+            metadata_versions(&text)
+                .into_iter()
+                .filter(|v| !v.ends_with("-SNAPSHOT") && coords.with_version(v).is_ok())
+                .collect(),
+        ))
+    }
+}
+
+/// Largest `maven-metadata.xml` read. Spring Boot itself, with hundreds of releases, lists under 20 KB.
+pub const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The `<version>` entries of a `maven-metadata.xml`'s `<versioning><versions>` list, in order,
+/// without duplicates. Not a general XML parser: the file is a fixed, flat shape, and anything that
+/// isn't a plain `<version>text</version>` inside `<versions>` is skipped.
+#[must_use]
+pub fn metadata_versions(xml: &str) -> Vec<String> {
+    let Some(start) = xml.find("<versions>") else {
+        return Vec::new();
+    };
+    let list = &xml[start + "<versions>".len()..];
+    let list = &list[..list.find("</versions>").unwrap_or(list.len())];
+    let mut seen = std::collections::HashSet::new();
+    list.split("<version>")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("</version>").map(|(v, _)| v.trim()))
+        .filter(|v| !v.is_empty() && !v.contains(['<', '&']))
+        .filter(|v| seen.insert(*v))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -351,6 +412,30 @@ mod tests {
     fn http_date() {
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
         assert_eq!(parse_http_date("yesterday"), None);
+    }
+
+    #[test]
+    fn metadata() {
+        let xml = r"<?xml version='1.0' encoding='UTF-8'?>
+<metadata>
+  <groupId>com.example</groupId>
+  <artifactId>demo</artifactId>
+  <version>2.0</version>
+  <versioning>
+    <latest>2.1-SNAPSHOT</latest>
+    <release>2.0</release>
+    <versions>
+      <version>1.0</version>
+      <version> 1.1 </version>
+      <version>1.1</version>
+      <version><![CDATA[x]]></version>
+      <version>2.0</version>
+      <version>2.1-SNAPSHOT</version>
+    </versions>
+  </versioning>
+</metadata>";
+        assert_eq!(metadata_versions(xml), ["1.0", "1.1", "2.0", "2.1-SNAPSHOT"]);
+        assert_eq!(metadata_versions("<metadata/>"), Vec::<String>::new());
     }
 
     #[test]

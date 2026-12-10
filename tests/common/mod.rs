@@ -201,6 +201,38 @@ pub fn api_error(err: &ClientError) -> Option<(u16, Option<TeaErrorCode>)> {
     }
 }
 
+/// Publish `maven-metadata.xml` for `group:artifact`, listing `versions`.
+pub async fn publish_metadata(server: &MockServer, group: &str, artifact: &str, versions: &[&str]) {
+    let list = versions.join("</version><version>");
+    let xml = format!(
+        "<metadata><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+         <versioning><versions><version>{list}</version></versions></versioning></metadata>"
+    );
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/maven2/{}/{artifact}/maven-metadata.xml",
+            group.replace('.', "/")
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+        .mount(server)
+        .await;
+}
+
+/// Wait up to 10 s for `check` to hold.
+pub async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
 /// Start a server over an in-memory store, reading Maven archives from `maven` (a mock server's
 /// `/maven2/`) if given.
 pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Settings)) -> TestServer {
@@ -220,6 +252,7 @@ pub async fn start(maven: Option<&MockServer>, configure: impl FnOnce(&mut Setti
         .map(|url| MavenRepository::new(url, client.clone(), settings.max_archive_bytes));
     let sbom_dir = tempfile::tempdir().unwrap();
     let resolver = Resolver::new(Store::in_memory(sbom_dir.path()).unwrap(), repo, client, &settings);
+    resolver.spawn_worker().await.unwrap();
     let state = AppState {
         resolver: resolver.clone(),
         settings: Arc::new(settings),

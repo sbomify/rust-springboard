@@ -12,6 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo run -- serve                           # API on 127.0.0.1:8000 (serve is the default)
 cargo run -- lookup 'pkg:maven/g/a@1.0'      # resolve one PURL, print the release
 cargo run -- poll                            # poll actuator targets once
+cargo run -- queue status                    # queue depth, via the running server's admin API (also: refresh, backfill)
 cargo test                                   # unit + integration tests, offline
 cargo test --test maven classifier           # one test
 cargo clippy --all-targets -- -D warnings    # clippy::pedantic is on in Cargo.toml
@@ -26,12 +27,14 @@ MSRV is 1.89 (duckdb needs 1.88); CI tests it. Keep `rust-version` in `Cargo.tom
 The rule, as in pypi-tea: **a lookup of a stored release never goes upstream**, and upstream work is bounded. Records and metadata are in DuckDB; SBOM content is on disk in `blobs.rs`, never in the database. **An SBOM is untrusted input of any size and is never held in memory**: it is streamed from the zip member or HTTP body to a staging file (hashed, compressed and size-capped as it goes), inspected from a 64 KiB prefix plus one streaming serde pass, and streamed back out on download.
 
 ```
-main.rs        CLI: serve / lookup / poll
+main.rs        CLI: serve / lookup / poll / queue (queue talks to the running server's admin API)
 app.rs         axum router, every TEA endpoint, paging and sorting, errors   (py: app.py, routes/tea.py)
 config.rs      Settings from SPRINGBOARD_* env vars; actuator targets TOML  (py: config.py)
 store.rs       All SQL (DuckDB). One connection behind a mutex; call it via Store::call (spawn_blocking)  (py: db.py, store.py)
 blobs.rs       SBOM content: one gzip file per distinct SBOM under SPRINGBOARD_SBOM_DIR, named by SHA-256, verified on read
-resolver.rs    Single-flight, bounded on-demand resolution; actuator polling (py: lookup.py, jobs.py, worker.py)
+jobs.rs        Work queue types and rules: priorities 0/5/9, leases, backoff, backfill lists (py: jobs.py)
+resolver.rs    Lookups via the queue, the queue runner, scheduled refresh; actuator polling (py: lookup.py, worker.py)
+admin.rs       Loopback-only admin API: GET /queue, POST /queue/refresh, POST /queue/backfill (py: refresh.py)
 ingest.rs      One jar or actuator target -> records + SBOM content, no storage (py: ingest.py)
 tea.rs         Pure builders from records to libtea-core models                (py: tea.py)
 maven.rs       Repository client: suffix-range open, RemoteSource (spools to disk without Range), checksums (py: services/pypi.py, wheel_reader.py)
@@ -43,11 +46,13 @@ purl.rs        Maven PURL parsing; coordinates restricted to path-safe character
 uuids.rs       Deterministic UUID v5                                         (py: services/uuids.py)
 ```
 
-Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> stored component (or an actuator-reported release for a main-jar PURL) -> otherwise join/start the single resolution of that jar and wait `resolve_wait` -> `LookupError::Pending` / `Overloaded` become 503 + Retry-After.
+Request flow for a PURL: handler -> `resolve_purl` -> `Resolver::release` -> stored component (or an actuator-reported release for a main-jar PURL) -> otherwise queue it at priority 0 (`Store::enqueue_lookup`, which joins an existing job), wait for the job's outcome on a `watch` channel for `resolve_wait` -> `LookupError::Pending` / `Overloaded` become 503 + Retry-After.
 
 ## Key rules
 
-- Handlers never do upstream I/O directly; only the resolver does.
+- Handlers never do upstream I/O directly; only the resolver does, and Maven work only as a job from the `jobs` table.
+- DuckDB allows one writing process: everything that writes runs in the server process. A CLI command that changes state goes through the admin API, or is documented as "server stopped" (`lookup`, `poll`). `Store::release_leases` at startup relies on this.
+- Don't index `jobs` columns other than the key: DuckDB rewrites indexed rows on update, and claims update lease columns constantly.
 - Never put SBOM content in the database, and never read a whole SBOM into memory (no `read_to_end`, `Vec<u8>` of content, `serde_json::Value` of a document). Stream through `AsyncBlobWriter` / `StagedBlob::reader` / `VerifiedReader`. `Store::save_component` moves staged blobs into place under the database lock, before the commit, and `sboms` stores only the digest.
 - DuckDB: `BIGINT` (not `INTEGER`, which is 32-bit), sequences for `pos`, `$n` parameters.
 - Every list is a keyset read in index order (`products_by_name`, `components_by_name`, `pos`), never `OFFSET`. Small per-entity lists are paged in memory with `window`.
